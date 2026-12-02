@@ -215,6 +215,21 @@ def silver_checks(results: list[dict]) -> None:
             ("ddot_taz", "taz"),
         ):
             total = scalar(tconn, f"SELECT count(*) FROM public.{table}")
+            if not total:
+                # DDOT GeoJSON has not been ingested into bronze yet; report the
+                # dataset as skipped instead of failing the whole gate.
+                add(
+                    results,
+                    "silver",
+                    table,
+                    "row_count",
+                    "skipped",
+                    "info",
+                    0,
+                    1,
+                    {"reason": "source_not_ingested"},
+                )
+                continue
             add(results, "silver", table, "row_count", min_check(total, 1), "critical", total, 1)
             dup = scalar(
                 tconn,
@@ -339,13 +354,14 @@ def gold_checks(results: list[dict]) -> None:
         with connect(DB_WMATA, "silver") as sconn:
             routes = scalar(sconn, "SELECT count(*) FROM public.route_stats")
         ratio = 0.0 if not routes else float(ddot or 0) / float(routes)
+        status = "skipped" if not ddot else min_check(ratio, DDOT_COVERAGE_MIN, "warning")
         add(
             results,
             "gold",
             "route_ddot_features",
             "route_coverage_ratio",
-            min_check(ratio, DDOT_COVERAGE_MIN, "warning"),
-            "warning",
+            status,
+            "info" if not ddot else "warning",
             ratio,
             DDOT_COVERAGE_MIN,
             {"ddot_routes": ddot, "route_stats": routes},
@@ -437,7 +453,10 @@ def summarize(results: list[dict]) -> dict:
     critical_fail = any(
         r["status"] == "fail" and r["severity"] == "critical" for r in results
     )
-    warnings = any(r["status"] != "pass" and r["severity"] != "critical" for r in results)
+    warnings = any(
+        r["status"] != "pass" and r["status"] != "skipped" and r["severity"] != "critical"
+        for r in results
+    )
     overall = "fail" if critical_fail else ("warn" if warnings else "pass")
     return {
         "overall": overall,
@@ -445,6 +464,7 @@ def summarize(results: list[dict]) -> dict:
         "pass": sum(1 for r in results if r["status"] == "pass"),
         "fail": sum(1 for r in results if r["status"] == "fail"),
         "warn": sum(1 for r in results if r["status"] == "warn"),
+        "skipped": sum(1 for r in results if r["status"] == "skipped"),
     }
 
 

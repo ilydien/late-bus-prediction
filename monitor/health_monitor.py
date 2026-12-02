@@ -60,6 +60,7 @@ DAGSTER_USER_CODE_PORT = int(os.environ.get("DAGSTER_USER_CODE_PORT", "4000"))
 CONSUMER_HEARTBEAT_PATH = os.environ.get("CONSUMER_HEARTBEAT_PATH", "/work/consumer/consumer_heartbeat")
 WMATA_POLLER_HEARTBEAT_PATH = os.environ.get("WMATA_POLLER_HEARTBEAT_PATH", "/work/dlt/wmata_poller_heartbeat")
 TOMTOM_POLLER_HEARTBEAT_PATH = os.environ.get("TOMTOM_POLLER_HEARTBEAT_PATH", "/work/dlt/tomtom_poller_heartbeat")
+TOMTOM_QUOTA_STATE_PATH = os.environ.get("TOMTOM_QUOTA_STATE_PATH", "/work/dlt/tomtom_quota_state.json")
 HEARTBEAT_MAX_AGE_SEC = int(os.environ.get("HEARTBEAT_MAX_AGE_SEC", "1800"))
 
 _STATE_LOCK = threading.Lock()
@@ -105,6 +106,22 @@ def _cadvisor_up(compose_service: str, max_age_s: int = 120) -> bool:
 
 def _telegram_configured() -> bool:
     return bool(os.environ.get("TELEGRAM_BOT_API_KEY", "").strip() and os.environ.get("TELEGRAM_CHAT_ID", "").strip())
+
+
+def _read_tomtom_quota() -> dict[str, object]:
+    """Read the poller's persisted daily quota state (survives counter resets)."""
+    try:
+        raw = json.loads(open(TOMTOM_QUOTA_STATE_PATH, encoding="utf-8").read())
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    used = raw.get("requests_used")
+    try:
+        used_int = int(used or 0)
+    except (TypeError, ValueError):
+        used_int = 0
+    return {"date": raw.get("date"), "requests_used": used_int}
 
 
 def _build_checks() -> list[tuple[str, Callable[[], bool]]]:
@@ -366,6 +383,7 @@ def build_monitoring_summary() -> dict[str, object]:
         "telegram_configured": _telegram_configured(),
         "services": services,
         "host": host,
+        "tomtom_quota": _read_tomtom_quota(),
         "alerts": alerts,
         "metrics": {
             "container_cpu_pct": _query_vm('sum by (name) (rate(container_cpu_usage_seconds_total{name!=""}[1m])) * 100'),

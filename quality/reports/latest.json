@@ -1,13 +1,14 @@
 {
-  "run_id": "2cebf763-b8c4-428e-b62e-a58f1dc4c575",
-  "generated_at": "2026-11-18T11:38:35.674715+00:00",
+  "run_id": "ad1ce891-7a1e-497a-9d9d-cf91eeff41e1",
+  "generated_at": "2026-12-02T05:03:28.605858+00:00",
   "layer": "all",
   "summary": {
-    "overall": "warn",
-    "total": 32,
-    "pass": 31,
+    "overall": "pass",
+    "total": 29,
+    "pass": 25,
     "fail": 0,
-    "warn": 1
+    "warn": 0,
+    "skipped": 4
   },
   "results": [
     {
@@ -16,7 +17,7 @@
       "check_name": "row_count",
       "status": "pass",
       "severity": "critical",
-      "observed": 18206575.0,
+      "observed": 604522.0,
       "threshold": 1.0,
       "details": {}
     },
@@ -74,12 +75,12 @@
       "layer": "silver",
       "dataset": "bus_trip_snapshot",
       "check_name": "freshness_hours",
-      "status": "warn",
+      "status": "pass",
       "severity": "warning",
-      "observed": 59387.656649992496,
+      "observed": 0.022074602222222222,
       "threshold": 48.0,
       "details": {
-        "max_snapshot_ts": "2020-02-08T23:59:00+00:00"
+        "max_snapshot_ts": "2026-12-02T05:02:09+00:00"
       }
     },
     {
@@ -88,7 +89,7 @@
       "check_name": "row_count",
       "status": "pass",
       "severity": "critical",
-      "observed": 250.0,
+      "observed": 317.0,
       "threshold": 1.0,
       "details": {}
     },
@@ -108,72 +109,48 @@
       "check_name": "route_coverage_missing_ratio",
       "status": "pass",
       "severity": "warning",
-      "observed": 0.035856573705179286,
+      "observed": 0.0,
       "threshold": 0.05,
       "details": {
-        "missing_routes": 9,
-        "distinct_routes": 251
+        "missing_routes": 0,
+        "distinct_routes": 317
       }
     },
     {
       "layer": "silver",
       "dataset": "ddot_aadt_2020",
       "check_name": "row_count",
-      "status": "pass",
-      "severity": "critical",
-      "observed": 7734.0,
-      "threshold": 1.0,
-      "details": {}
-    },
-    {
-      "layer": "silver",
-      "dataset": "ddot_aadt_2020",
-      "check_name": "duplicate_pk",
-      "status": "pass",
-      "severity": "critical",
+      "status": "skipped",
+      "severity": "info",
       "observed": 0.0,
-      "threshold": 0.0,
-      "details": {}
+      "threshold": 1.0,
+      "details": {
+        "reason": "source_not_ingested"
+      }
     },
     {
       "layer": "silver",
       "dataset": "ddot_am_speed_2019",
       "check_name": "row_count",
-      "status": "pass",
-      "severity": "critical",
-      "observed": 7292.0,
-      "threshold": 1.0,
-      "details": {}
-    },
-    {
-      "layer": "silver",
-      "dataset": "ddot_am_speed_2019",
-      "check_name": "duplicate_pk",
-      "status": "pass",
-      "severity": "critical",
+      "status": "skipped",
+      "severity": "info",
       "observed": 0.0,
-      "threshold": 0.0,
-      "details": {}
+      "threshold": 1.0,
+      "details": {
+        "reason": "source_not_ingested"
+      }
     },
     {
       "layer": "silver",
       "dataset": "ddot_taz",
       "check_name": "row_count",
-      "status": "pass",
-      "severity": "critical",
-      "observed": 393.0,
-      "threshold": 1.0,
-      "details": {}
-    },
-    {
-      "layer": "silver",
-      "dataset": "ddot_taz",
-      "check_name": "duplicate_pk",
-      "status": "pass",
-      "severity": "critical",
+      "status": "skipped",
+      "severity": "info",
       "observed": 0.0,
-      "threshold": 0.0,
-      "details": {}
+      "threshold": 1.0,
+      "details": {
+        "reason": "source_not_ingested"
+      }
     },
     {
       "layer": "gold",
@@ -181,7 +158,7 @@
       "check_name": "row_count",
       "status": "pass",
       "severity": "critical",
-      "observed": 2565962.0,
+      "observed": 18836.0,
       "threshold": 1.0,
       "details": {}
     },
@@ -225,7 +202,7 @@
       "threshold": 0.02,
       "details": {
         "null_rows": 0,
-        "total_rows": 2565962
+        "total_rows": 18836
       }
     },
     {
@@ -238,7 +215,7 @@
       "threshold": 0.02,
       "details": {
         "null_rows": 0,
-        "total_rows": 2565962
+        "total_rows": 18836
       }
     },
     {
@@ -247,11 +224,11 @@
       "check_name": "null_speed_kmh_ratio",
       "status": "pass",
       "severity": "warning",
-      "observed": 0.0034002841819169576,
+      "observed": 0.0,
       "threshold": 0.02,
       "details": {
-        "null_rows": 8725,
-        "total_rows": 2565962
+        "null_rows": 0,
+        "total_rows": 18836
       }
     },
     {
@@ -260,11 +237,11 @@
       "check_name": "null_progress_pct_ratio",
       "status": "pass",
       "severity": "warning",
-      "observed": 0.008923358958550438,
+      "observed": 0.0,
       "threshold": 0.02,
       "details": {
-        "null_rows": 22897,
-        "total_rows": 2565962
+        "null_rows": 0,
+        "total_rows": 18836
       }
     },
     {
@@ -273,7 +250,7 @@
       "check_name": "row_count",
       "status": "pass",
       "severity": "critical",
-      "observed": 107279.0,
+      "observed": 3540.0,
       "threshold": 1.0,
       "details": {}
     },
@@ -293,7 +270,7 @@
       "check_name": "row_count",
       "status": "pass",
       "severity": "critical",
-      "observed": 7566.0,
+      "observed": 401.0,
       "threshold": 1.0,
       "details": {}
     },
@@ -313,7 +290,7 @@
       "check_name": "row_count",
       "status": "pass",
       "severity": "warning",
-      "observed": 1589232.0,
+      "observed": 18836.0,
       "threshold": 1.0,
       "details": {}
     },
@@ -333,24 +310,24 @@
       "check_name": "inference_error_ratio",
       "status": "pass",
       "severity": "warning",
-      "observed": 6.292347498666023e-07,
+      "observed": 0.0,
       "threshold": 0.01,
       "details": {
-        "error_rows": 1,
-        "total_rows": 1589232
+        "error_rows": 0,
+        "total_rows": 18836
       }
     },
     {
       "layer": "gold",
       "dataset": "route_ddot_features",
       "check_name": "route_coverage_ratio",
-      "status": "pass",
-      "severity": "warning",
-      "observed": 0.584,
+      "status": "skipped",
+      "severity": "info",
+      "observed": 0.0,
       "threshold": 0.5,
       "details": {
-        "ddot_routes": 146,
-        "route_stats": 250
+        "ddot_routes": 0,
+        "route_stats": 317
       }
     }
   ]

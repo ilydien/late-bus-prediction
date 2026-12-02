@@ -119,6 +119,15 @@ def _finalize_gold(context: AssetExecutionContext) -> None:
         silver_max = scur.fetchone()[0]
 
     with _gold_conn() as conn, conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('public.data_quality_quarantine') IS NOT NULL")
+        if cur.fetchone()[0]:
+            from quality.quarantine import quarantine_gold_staging
+
+            q_res = quarantine_gold_staging()
+            if q_res.get("quarantined_count"):
+                context.log.warning(
+                    f"quarantined={q_res['quarantined_count']} reasons={q_res['reasons']}"
+                )
         cur.execute("SELECT count(*) FROM public.trip_delay_features_staging")
         staged = cur.fetchone()[0]
         merged = 0

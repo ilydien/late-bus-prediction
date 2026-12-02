@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import unittest
 from datetime import datetime, timezone
 from unittest.mock import patch
@@ -102,11 +103,22 @@ def fake_conn():
 
 class ServingApiTest(unittest.TestCase):
     def setUp(self):
+        self._env_patch = patch.dict(
+            os.environ,
+            {
+                "API_AUTH_ENABLED": "true",
+                "API_VIEWER_KEY": "test-viewer-key",
+                "API_OPERATOR_KEY": "test-operator-key",
+                "API_ADMIN_KEY": "test-admin-key",
+            },
+        )
+        self._env_patch.start()
         main.app.dependency_overrides[main.get_conn] = fake_conn
-        self.client = TestClient(main.app)
+        self.client = TestClient(main.app, headers={"X-API-Key": "test-admin-key"})
 
     def tearDown(self):
         main.app.dependency_overrides.clear()
+        self._env_patch.stop()
 
     def test_health(self):
         response = self.client.get("/health")
@@ -376,6 +388,102 @@ class ServingApiTest(unittest.TestCase):
             self.assertIn(key, body)
         self.assertEqual(len(body["delay_distribution"]), 5)
         self.assertEqual(len(body["progress_curve"]), 5)
+
+    def test_prediction_payload_validation_valid_and_malformed(self):
+        valid = self.client.post(
+            "/v1/predictions/validate",
+            json={"trip_key": "t1|2026-12-01", "route_id": "70", "deviation_now": 3.5, "progress_pct": 0.7, "speed_kmh": 22.0},
+        )
+        self.assertEqual(valid.status_code, 200)
+        self.assertEqual(valid.json()["status"], "success")
+        self.assertEqual(valid.json()["route_id"], "70")
+
+        malformed = self.client.post(
+            "/v1/predictions/validate",
+            json={"trip_key": "", "route_id": "70", "deviation_now": 999.0, "progress_pct": 1.8},
+        )
+        self.assertEqual(malformed.status_code, 422)
+        self.assertEqual(malformed.json()["detail"]["status"], "error")
+        self.assertGreaterEqual(len(malformed.json()["detail"]["errors"]), 3)
+
+
+class SecurityRbacTest(unittest.TestCase):
+    def setUp(self):
+        self._env_patch = patch.dict(
+            os.environ,
+            {
+                "API_AUTH_ENABLED": "true",
+                "API_VIEWER_KEY": "test-viewer-key",
+                "API_OPERATOR_KEY": "test-operator-key",
+                "API_ADMIN_KEY": "test-admin-key",
+            },
+        )
+        self._env_patch.start()
+        with main._AUDIT_LOCK:
+            main._AUDIT_LOG.clear()
+        main.app.dependency_overrides[main.get_conn] = fake_conn
+        self.client = TestClient(main.app)
+
+    def tearDown(self):
+        main.app.dependency_overrides.clear()
+        self._env_patch.stop()
+
+    def test_public_routes_and_unauthenticated_401(self):
+        self.assertEqual(self.client.get("/health").status_code, 200)
+        self.assertEqual(self.client.get("/").status_code, 200)
+
+        for ep in ("/v1/freshness", "/v1/ops/overview", "/v1/ops/logs", "/v1/admin/audit"):
+            resp = self.client.get(ep)
+            self.assertEqual(resp.status_code, 401, f"expected 401 for {ep}")
+
+        bad = self.client.get("/v1/freshness", headers={"X-API-Key": "wrong-key"})
+        self.assertEqual(bad.status_code, 401)
+
+    def test_viewer_role_403_on_operator_and_admin(self):
+        hdr = {"X-API-Key": "test-viewer-key"}
+        me = self.client.get("/v1/auth/me", headers=hdr)
+        self.assertEqual(me.status_code, 200)
+        self.assertEqual(me.json()["role"], "viewer")
+        self.assertFalse(me.json()["permissions"]["ops_observability"])
+
+        self.assertEqual(self.client.get("/v1/freshness", headers=hdr).status_code, 200)
+        self.assertEqual(
+            self.client.get("/v1/stream/events?oneshot=true&api_key=test-viewer-key").status_code,
+            200,
+        )
+        self.assertEqual(self.client.get("/v1/ops/overview", headers=hdr).status_code, 403)
+        self.assertEqual(self.client.get("/v1/ops/logs", headers=hdr).status_code, 403)
+        self.assertEqual(self.client.get("/v1/admin/audit", headers=hdr).status_code, 403)
+        self.assertEqual(self.client.post("/v1/admin/test-alert", headers=hdr).status_code, 403)
+
+    def test_operator_role_403_on_admin_but_200_on_ops(self):
+        hdr = {"Authorization": "Bearer test-operator-key"}
+        with patch.object(main, "_fetch_json_url", return_value=None):
+            self.assertEqual(self.client.get("/v1/ops/overview", headers=hdr).status_code, 200)
+        with patch.object(main, "_query_vl_logs", return_value={"query": "*", "reachable": True, "count": 0, "logs": []}):
+            self.assertEqual(self.client.get("/v1/ops/logs", headers=hdr).status_code, 200)
+        self.assertEqual(self.client.get("/v1/admin/audit", headers=hdr).status_code, 403)
+        self.assertEqual(self.client.get("/v1/admin/config-summary", headers=hdr).status_code, 403)
+        self.assertEqual(self.client.post("/v1/admin/test-alert", headers=hdr).status_code, 403)
+
+    def test_admin_audit_and_config_summary(self):
+        # Trigger one 401 and one 403 first
+        self.client.get("/v1/ops/overview")
+        self.client.get("/v1/admin/audit", headers={"X-API-Key": "test-viewer-key"})
+
+        adm = {"X-API-Key": "test-admin-key"}
+        cfg = self.client.get("/v1/admin/config-summary", headers=adm)
+        self.assertEqual(cfg.status_code, 200)
+        self.assertTrue(cfg.json()["auth_enabled"])
+        self.assertEqual(cfg.json()["roles_configured"], ["admin", "operator", "viewer"])
+
+        audit = self.client.get("/v1/admin/audit?limit=10", headers=adm)
+        self.assertEqual(audit.status_code, 200)
+        events = audit.json()["events"]
+        statuses = {e["status_code"] for e in events}
+        self.assertIn(401, statuses)
+        self.assertIn(403, statuses)
+        self.assertIn(200, statuses)
 
 
 if __name__ == "__main__":
