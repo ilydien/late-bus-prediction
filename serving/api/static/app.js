@@ -301,6 +301,9 @@
     logLiveTimer: null,
     selectedLogEntry: null,
     transitDataKey: null,
+    apiKey: (localStorage.getItem("metropulse_api_key") || "").trim(),
+    coverage: null,
+    initialLoad: true,
 
     streamStatus: null,
     opsOverview: null,
@@ -384,6 +387,12 @@
     return Boolean(state.user && state.user.is_admin);
   }
 
+  function authHeaders(extra = {}) {
+    const h = { ...extra };
+    if (state.apiKey) h["X-API-Key"] = state.apiKey;
+    return h;
+  }
+
   function setAuthView(mode) {
     document.body.setAttribute("data-auth", mode);
   }
@@ -392,6 +401,9 @@
     if (!state.user) return;
     stopRealtimeConnections();
     state.user = null;
+    state.apiKey = "";
+    localStorage.removeItem("metropulse_api_key");
+    setDataError("");
     setAuthView("guest");
     if (window.location.pathname !== "/login") {
       window.history.replaceState({ page: "login" }, "", "/login");
@@ -399,9 +411,13 @@
     showLoginError("Your session expired. Please sign in again.");
   }
 
-  async function fetchJsonOrNull(url) {
+  async function fetchJsonOrNull(url, options = {}) {
     try {
-      const res = await fetch(url, { credentials: "same-origin" });
+      const res = await fetch(url, {
+        ...options,
+        credentials: "same-origin",
+        headers: authHeaders(options.headers || {}),
+      });
       if (res.status === 401) {
         handleSessionExpired();
         return null;
@@ -2667,6 +2683,8 @@
           <span class="badge emerald">Pass ${dqSum.pass}</span>
           <span class="badge amber">Warn ${dqSum.warn}</span>
           <span class="badge ${dqSum.fail > 0 ? "crimson" : "neutral"}">Fail ${dqSum.fail}</span>
+          ${dqSum.skipped ? `<span class="badge neutral mono">Skipped ${dqSum.skipped}</span>` : ""}
+          ${dqSum.quarantined ? `<span class="badge crimson mono">Quarantined ${dqSum.quarantined}</span>` : ""}
         `;
       }
     }
@@ -2780,6 +2798,23 @@
     sel.value = cur;
   }
 
+  function setDataError(message) {
+    const el = document.getElementById("data-load-error");
+    if (!el) return;
+    if (!message) {
+      el.style.display = "none";
+      el.innerHTML = "";
+      return;
+    }
+    el.style.display = "flex";
+    el.innerHTML = `<span><strong>Tidak dapat memuat data.</strong> ${escapeHtml(message)}</span>
+      <button class="btn" id="data-load-retry" type="button">Coba lagi</button>`;
+    document.getElementById("data-load-retry")?.addEventListener("click", () => {
+      state.initialLoad = true;
+      loadDashboard(false);
+    });
+  }
+
   function syncDateInputsFromPreset(maxServiceDate) {
     if (!maxServiceDate) return;
     if (state.datePreset === "today") {
@@ -2789,8 +2824,11 @@
       document.getElementById("end-date").value = maxServiceDate;
       document.getElementById("start-date").value = shiftDateIso(maxServiceDate, -7);
     } else if (state.datePreset === "archive") {
-      document.getElementById("start-date").value = "2020-02-01";
-      document.getElementById("end-date").value = "2020-02-29";
+      const arc = (state.coverage && state.coverage.archive) || {};
+      const start = arc.min_date || "2020-01-06";
+      const end = arc.max_date || start;
+      document.getElementById("start-date").value = start;
+      document.getElementById("end-date").value = end;
     }
   }
 
@@ -2806,11 +2844,25 @@
     return `${startDate}|${endDate}|${state.routeId || ""}`;
   }
 
-  async function loadDashboard(zoomToBuses = false) {
+  async function loadDashboard(zoomToBuses = false, attempt = 1) {
     if (!state.user) return;
-    if (document.hidden && !zoomToBuses) return;
+    // Background tabs skip routine refreshes, but the very first load must always run
+    // so a dashboard opened in an inactive tab is not left blank.
+    if (document.hidden && !zoomToBuses && !state.initialLoad) return;
+
     const streamResp = await fetchJsonOrNull("/v1/stream/status");
     if (!state.user) return;
+    if (!streamResp) {
+      if (attempt < 3) {
+        setDataError(`Mencoba ulang memuat data (${attempt}/3)…`);
+        await new Promise(resolve => setTimeout(resolve, 1200 * attempt));
+        return loadDashboard(zoomToBuses, attempt + 1);
+      }
+      setDataError("Endpoint /v1/stream/status tidak merespons. Periksa container serving-api (docker compose ps).");
+      return;
+    }
+    setDataError(null);
+    state.initialLoad = false;
     state.streamStatus = streamResp;
     const fresh = (streamResp && streamResp.freshness) || {};
     const maxDate = fresh.max_service_date || "2026-11-22";
@@ -2923,7 +2975,10 @@
       return;
     }
 
-    state.sseSource = new EventSource("/v1/stream/events");
+    const sseUrl = state.apiKey
+      ? `/v1/stream/events?api_key=${encodeURIComponent(state.apiKey)}`
+      : "/v1/stream/events";
+    state.sseSource = new EventSource(sseUrl);
     state.sseSource.addEventListener("connected", ev => {
       try {
         const info = JSON.parse(ev.data || "{}");
@@ -2980,10 +3035,12 @@
   async function enterAuthenticatedApp(targetPage = null) {
     updateRoleUI();
     setAuthView("authenticated");
+    state.initialLoad = true;
     const rawPage = targetPage || state.intendedPage || pageFromPath(window.location.pathname);
     const startPage = rawPage === "pipeline" && !isAdmin() ? "overview" : rawPage;
     state.intendedPage = null;
     navigateTo(startPage, { pushState: true });
+    state.coverage = await fetchJsonOrNull("/v1/coverage");
     await populateRoutesDropdown();
     await loadDashboard(false);
     connectSSE();
@@ -3045,6 +3102,8 @@
       await fetch("/v1/auth/logout", { method: "POST", credentials: "same-origin" });
     } catch (_e) {}
     state.user = null;
+    state.apiKey = "";
+    localStorage.removeItem("metropulse_api_key");
     state.opsOverview = null;
     state.opsLogs = null;
     state.adminUsers = null;
@@ -3072,7 +3131,7 @@
       state.intendedPage = pageFromPath(rawPath);
     }
     try {
-      const res = await fetch("/v1/auth/me", { credentials: "same-origin" });
+      const res = await fetch("/v1/auth/me", { credentials: "same-origin", headers: authHeaders() });
       const data = res.ok ? await res.json() : null;
       if (data && data.authenticated && data.user) {
         state.user = data.user;
@@ -3154,8 +3213,14 @@
     document.getElementById("preset-live7-btn").addEventListener("click", () => {
       state.datePreset = "live7"; updatePresetButtons(); syncDateInputsFromPreset(state.lastMaxServiceDate || "2026-11-22"); loadDashboard(false);
     });
-    document.getElementById("preset-archive-btn").addEventListener("click", () => {
-      state.datePreset = "archive"; updatePresetButtons(); syncDateInputsFromPreset("2020-02-29"); loadDashboard(false);
+    document.getElementById("preset-archive-btn").addEventListener("click", async () => {
+      state.datePreset = "archive";
+      updatePresetButtons();
+      if (!state.coverage) {
+        state.coverage = await fetchJsonOrNull("/v1/coverage");
+      }
+      syncDateInputsFromPreset(state.lastMaxServiceDate || "2026-11-22");
+      loadDashboard(false);
     });
     document.getElementById("apply-date-btn").addEventListener("click", () => {
       state.datePreset = "custom"; updatePresetButtons(); loadDashboard(false);
@@ -3317,9 +3382,33 @@
         loadDashboard(false);
       }
     });
+
+    document.getElementById("ops-admin-test-alert-btn")?.addEventListener("click", async () => {
+      const btn = document.getElementById("ops-admin-test-alert-btn");
+      if (btn) btn.disabled = true;
+      const res = await fetchJsonOrNull("/v1/admin/test-alert", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "FIRING", level: "INFO", message: "Admin audit test alert from MetroPulse DC" }),
+      });
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = res && res.sent ? "Alert Sent!" : "Relay Checked";
+        setTimeout(() => { btn.textContent = "Send Test Alert"; }, 1800);
+      }
+      await loadAdminGovernance();
+    });
   }
 
   document.addEventListener("DOMContentLoaded", async () => {
+    // Allow a one-off bootstrap via ?api_key=... (handy for demos), then keep it
+    // in localStorage and strip it from the address bar.
+    const urlKey = new URLSearchParams(window.location.search).get("api_key");
+    if (urlKey && urlKey.trim()) {
+      state.apiKey = urlKey.trim();
+      localStorage.setItem("metropulse_api_key", state.apiKey);
+      window.history.replaceState({}, "", window.location.pathname);
+    }
     applyTheme(state.theme, false);
     bindEvents();
     await checkSessionOnBoot();

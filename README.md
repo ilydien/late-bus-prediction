@@ -1,8 +1,8 @@
 # WMATA Real-Time Lateness Platform
 
-A medallion-architecture data platform for **WMATA** (Washington Metropolitan Area Transit Authority) transit and traffic data. Bronze objects live in **SeaweedFS** (S3), silver and gold tables live in two-node **PostgreSQL + Spock** multi-master clusters, and changes are streamed into **NATS JetStream** through **Debezium** and SeaweedFS filer webhooks. Every database client reaches the silver and gold clusters through **HAProxy**.
+A medallion-architecture data platform for **WMATA** (Washington Metropolitan Area Transit Authority) transit and traffic data, predicting **bus lateness at the route's final stop** in near real time. Bronze objects live in **SeaweedFS** (S3), silver and gold tables live in two-node **PostgreSQL + Spock** multi-master clusters, and changes are streamed into **NATS JetStream** through **Debezium** and SeaweedFS filer webhooks. Every database client reaches the silver and gold clusters through **HAProxy**. Predictions are served by a FastAPI backend and the **MetroPulse DC** dashboard, with metrics/logs/alerts in VictoriaMetrics, VictoriaLogs, and vmalert.
 
-> **Status:** infrastructure scaffold, validated end to end on a local Docker host. Containers, databases, buckets, streams, CDC wiring, Spock replication and HAProxy routing are in place and smoke-tested. Batch bronze/silver/gold, the automatic NATS -> silver consumer, ML training and the weekly retraining scaffold are implemented; the retraining schedule is intentionally **STOPPED** until live 2026 data exists. dbt models, dlt pipelines, ML inference and the dashboard are still placeholders — see [Status & Roadmap](#status--roadmap) and [docs/retraining.md](docs/retraining.md).
+> **Status: end-to-end operational on a local Docker host (32 containers).** Live polling (WMATA + TomTom), NATS → Spark → Silver merge, Gold features, LightGBM training + MLflow registry, stream inference, the MetroPulse DC dashboard (5 pages), 27-service health monitoring, 10 alert rules with Telegram relay, RBAC + audit, row-level quarantine, verified backup/restore, and measured benchmarks are all implemented and exercised. This repository is the submission for **TBP: Advanced Data Platform Engineering** — see [docs/evidence_matrix.md](docs/evidence_matrix.md) for the requirement-by-requirement proof index.
 
 ---
 
@@ -17,6 +17,9 @@ A medallion-architecture data platform for **WMATA** (Washington Metropolitan Ar
 - [SeaweedFS and the Event Bridge](#seaweedfs-and-the-event-bridge)
 - [NATS NUI](#nats-nui)
 - [Spark & Trino](#spark--trino)
+- [Serving API & Dashboard](#serving-api--dashboard)
+- [Observability, Alerting & Security](#observability-alerting--security)
+- [Operations: Backup, Recovery & Benchmarks](#operations-backup-recovery--benchmarks)
 - [Tech Stack](#tech-stack)
 - [Prerequisites](#prerequisites)
 - [Setup & Run](#setup--run)
@@ -105,52 +108,43 @@ The infrastructure database (`postgres-infra`) is separate and remains a single 
 
 ```text
 .
-├── compose.dev.yaml            # All services (dev profile)
-├── .env.example                # Environment template
-├── dagster/
-│   ├── definitions.py          # Definitions + four IO managers (no assets yet)
-│   ├── resources/
-│   │   └── postgres_io_manager.py
-│   ├── etl/Containerfile       # User-code image (dbt, dlt, GX, ML libs)
-│   └── daemon/Containerfile    # Webserver + daemon image
-├── dbt/
-│   ├── dbt_project.yml
-│   ├── profiles.yml            # Four targets: silver/gold x wmata/traffic
-│   ├── macros/                 # Empty; declared in macro-paths
-│   └── models/
-│       ├── sources.yml         # Single `silver` source, no fixed database
-│       ├── silver/{wmata,traffic}/
-│       └── gold/{wmata,traffic}/
-├── dlt/
-│   └── Containerfile           # Ingestion image only (no pipelines yet)
-├── seaweedfs/
-│   └── bridge/                 # Filer webhook -> NATS JetStream
-│       ├── app.py
-│       └── Containerfile
+├── compose.dev.yaml            # All 32 services (dev profile)
+├── .env.example                # Environment template (no secrets)
+├── dlt/                        # Ingestion (poller + archive ingest)
+│   ├── ingest_wmata_2020.py    # WMATA 2020 archive -> bronze
+│   ├── poll_wmata_live.py      # WMATA live BusPositions poller (60 s)
+│   └── poll_tomtom_traffic.py  # TomTom flow + incidents poller (10 min)
+├── seaweedfs/bridge/           # Filer webhook -> NATS JetStream
+├── consumer/                   # NATS -> Spark -> silver (long-running)
+│   ├── bronze_consumer.py
+│   └── merge_silver.py         # idempotent ON CONFLICT upsert
 ├── spark/
-│   ├── Containerfile           # Spark 4.3 + S3A/AWS SDK/Postgres JDBC jars
+│   ├── jobs/                   # bronze_to_silver, build_gold, parquet export
 │   ├── conf/spark-defaults.conf
-│   └── jobs/                   # bronze_check.py
-├── configs/
-│   ├── postgres/               # init-dbs-infra.sh (infra only)
-│   ├── spock/init/             # per-node config, databases, extensions, pg_hba
-│   ├── spock/wire/             # one-shot node + subscription wiring
-│   ├── haproxy/haproxy.cfg     # silver/gold RW+RO frontends
-│   ├── seaweedfs/              # s3.json, notification.toml
-│   ├── debezium/               # wmata.properties, traffic.properties
-│   ├── nui/contexts/           # NATS NUI connection contexts
-│   ├── dagster/                # dagster.yaml, workspace.yaml
-│   ├── vector/                 # vector.yaml
-│   ├── mlflow/                 # Containerfile
-│   ├── trino/                  # config + catalog/*.properties
-│   └── dashboard.placeholder/  # Caddyfile (not wired to a service yet)
-├── monitor/
-│   ├── health_monitor.py
 │   └── Containerfile
-├── shared/
-│   ├── alerts.py
-│   ├── logging.py
-│   └── retry.py
+├── silver/ddl/                 # silver + staging tables
+├── gold/ddl/                   # gold tables, quality, lineage, inference, serving, quarantine
+├── gold/finalize_gold.py       # quarantine -> upsert -> watermark
+├── geo/build_route_ddot.py     # route x DDOT feature build
+├── quality/                    # custom checks, GX gate, row-level quarantine
+├── governance/run_log.py       # pipeline_runs lineage helper
+├── ml/                         # train, promote, batch inference, stream inference
+├── serving/api/                # FastAPI + MetroPulse DC dashboard (static/)
+├── monitor/health_monitor.py   # 27 probes + vmalert -> Telegram relay
+├── shared/                     # logging (JSON+run_id), metrics, alerts, retry
+├── tools/                      # backfill, DLQ replay, backup, restore, benchmark
+├── dagster/                    # 7 assets, 5 jobs, 5 schedules, IO managers
+├── dbt/                        # profiles + sources (validation target)
+├── configs/                    # spock, haproxy, debezium, vector, vmalert, trino, mlflow, grafana
+├── docs/                       # runbooks, contracts, ADRs, evidence, reports
+│   ├── adr/                    # ADR-01 broker, ADR-02 storage, ADR-03 processing,
+│   │                           # ADR-04 ML, ADR-05 recovery, ADR-07 analytical storage
+│   ├── evidence_matrix.md      # F-01..F-20 requirement -> code -> proof
+│   ├── security_audit.md       # access matrix, secrets, threat checklist
+│   ├── recovery_runbook.md     # backup/restore + failover drill timeline
+│   ├── benchmark.md            # F-19 results & bottleneck analysis
+│   └── runbooks/alerts.md      # alert A..E troubleshooting
+├── tests/                      # 76 unit tests (pytest)
 └── storage/                    # gitignored; created at runtime
 ```
 
@@ -158,12 +152,12 @@ The infrastructure database (`postgres-infra`) is separate and remains a single 
 
 ## Data Flow
 
-1. **Ingestion (planned).** dlt pipelines write raw objects into the SeaweedFS buckets.
-2. **Bronze events.** The SeaweedFS filer emits a webhook for every create/update/delete under the two bronze buckets. `seaweedfs-bridge` maps the object path to a subject and publishes the raw envelope to JetStream.
-3. **Silver.** dbt models build the silver tables through HAProxy RW (`haproxy:5433`, one database per domain). Spock replicates each committed change to the other silver node.
-4. **Silver CDC.** Two Debezium Server instances tail the silver WAL with `pgoutput` through HAProxy and publish change events to the silver streams.
-5. **Gold.** Dagster assets read silver and write gold tables through HAProxy RW (`haproxy:5434`) using the layer-specific IO managers. Spock replicates gold changes to the other gold node.
-6. **Consumers (planned).** Inference and dashboard services consume the NATS streams and read gold through HAProxy.
+1. **Ingestion.** `wmata-poller` (60 s) and `tomtom-poller` (10 min) write raw objects to `s3://wmata/bronze_2026/…` and `s3://traffic/tomtom/…`; the one-shot `dlt` job backfills the 2020 WMATA archive into `s3://wmata/bronze_2020/…`.
+2. **Bronze events.** The SeaweedFS filer emits a webhook per create/update/delete. `seaweedfs-bridge` maps the object path to a subject and publishes the envelope to JetStream; an upload therefore never waits for a scheduler.
+3. **Silver.** The `consumer` service pulls events, validates/dedups/enforces event-time lateness, runs the Spark `bronze_to_silver` job into staging, then `merge_silver.py` upserts into Silver through HAProxy RW (`haproxy:5433`). Spock replicates each commit to the other node.
+4. **Silver CDC.** Two Debezium Server instances tail the Silver WAL (`pgoutput`, filtered to non-staging tables) and publish change events to the silver streams.
+5. **Gold.** Dagster/Spark assets build `trip_delay_features`, route marts, DDOT features, and Parquet snapshots through HAProxy RW (`haproxy:5434`); invalid staging rows are quarantined first.
+6. **Consumers.** `stream-inference` scores the newest features with `trip_delay_lgbm@champion`, writes `model_predictions`, publishes to `wmata.realtime.inference`, and `serving-api` exposes it to the MetroPulse DC dashboard (SSE for live updates).
 
 ### Event payloads
 
@@ -333,6 +327,73 @@ docker compose -f compose.dev.yaml --profile dev exec trino \
 ```
 
 Trino UI: <http://localhost:8080>. Bronze (SeaweedFS) is **not** exposed as a Trino catalog; querying it would require an Iceberg/Hive catalog and a metastore.
+
+---
+
+## Serving API & Dashboard
+
+**MetroPulse DC** — 5-page dashboard served by FastAPI at `http://localhost:18000`:
+
+| Page | Path | Purpose |
+|---|---|---|
+| Executive Pulse | `/` | SLA, delay distribution, hotspot routes/corridors |
+| Live Fleet Map | `/live-map` | GPS fleet, TomTom flow & incidents, per-bus cause diagnosis |
+| Root Cause | `/root-cause` | delay cascade along trip progress, feature correlations |
+| ML Forecast | `/ml-forecast` | +15 min predictions, MAE/RMSE, calibration scatter |
+| Pipeline Health | `/pipeline` | Tier 1/2/3 service health, replication, job performance, DQ, live logs |
+
+API: 20+ read-only endpoints (see [docs/serving_api.md](docs/serving_api.md)) covering
+routes, reliability, predictions, model performance, live buses, TomTom corridors/incidents,
+stream status/events, ops overview/logs, and an inference payload validator.
+
+Authentication & RBAC (`F-16`): `API_VIEWER_KEY` / `API_OPERATOR_KEY` / `API_ADMIN_KEY`
+via `X-API-Key`, `Bearer`, or `?api_key=`. Unauthenticated `/v1/*` → `401`;
+insufficient role → `403`; every denial is audited and visible at `/v1/admin/audit`.
+
+---
+
+## Observability, Alerting & Security
+
+| Concern | Implementation |
+|---|---|
+| Metrics | VictoriaMetrics scrapes 10 targets (cAdvisor, HAProxy, NATS, 3× Postgres exporters, monitor, vmalert, VM, VL) |
+| Logs | Vector parses Docker logs → JSON with `service`, `level`, `run_id`, `log_format` → VictoriaLogs |
+| Health | `monitor` probes **27 services** every 30 s (HTTP/TCP, heartbeat files, cAdvisor liveness) |
+| Alerts | 10 vmalert rules → `monitor` relay → Telegram (`FIRING` / `RESOLVED`) |
+| Audit | RBAC denials + sensitive access logged as `job="security_audit"` and exposed to admins |
+| Secrets | `.env` only (gitignored); `.env.example` carries placeholders, no live keys |
+
+Alert rules: `PipelineJobFailed`, `StreamConsumerLagHigh`, `StreamFreshnessStale`,
+`ServiceDown`, `HostResourceHigh`, `VictoriaMetricsDiskLow`, `SpockReplicationDown`,
+`HAProxyBackendDown`, `DlqMessagesPresent`, `ServingApiDown`.
+Runbooks: [docs/runbooks/alerts.md](docs/runbooks/alerts.md).
+Security posture & threat checklist: [docs/security_audit.md](docs/security_audit.md).
+
+---
+
+## Operations: Backup, Recovery & Benchmarks
+
+```bash
+./tools/backup.sh                        # DB dumps + S3 inventory + state + configs + SHA256SUMS
+./tools/restore.sh <backup> --verify-only
+./tools/restore.sh <backup> --db-gold    # or --db-silver | --db-infra | --s3 | --all
+
+./tools/backfill_bronze.py --limit 1     # replay existing bronze objects into NATS
+python3 tools/replay_dlq.py --list       # inspect dead-letter queue
+python3 tools/benchmark.py --label baseline --out docs/benchmark_results.csv
+./tools/maintenance.sh                   # VACUUM (ANALYZE) + refresh the DQ panel
+```
+
+Verified drills (details in [docs/recovery_runbook.md](docs/recovery_runbook.md)):
+
+| Drill | Result |
+|---|---|
+| Backup → `TRUNCATE` → restore Gold | 4.519 rows and MD5 digest identical |
+| `stop spock-silver-1` | HAProxy moved RW to node 2, 590.501 rows still readable (RPO 0) |
+| `start spock-silver-1` | `spock.sub_show_status() = replicating` again in ±23 s |
+
+Performance: [docs/benchmark.md](docs/benchmark.md) — API p95 26 ms, stream lag p95 11 s,
+batch merge ≈11.600 rows/s, and a 22× speed-up from reusing the SparkSession.
 
 ---
 
@@ -575,24 +636,29 @@ Step 3 requires the AWS CLI (or any S3 client). Deleting the object should also 
 | Spark standalone cluster (`spark-master`, `spark-worker`, `spark-submit`) | Implemented; S3A + JDBC smoke test passes |
 | Trino catalogs over silver/gold Postgres | Implemented; four catalogs verified |
 | Silver CDC configuration | Implemented; change event validated on a probe table |
-| dbt models | Placeholder (`.gitkeep` only, `sources.yml` has `PLACEHOLDER_TABLE`); project parses |
+| dbt models | dbt is used for connectivity/validation (`sources.yml`); transformations run in Spark + SQL DDL because Spock needs explicit primary keys and staging/upsert control |
 | NATS -> silver consumer | Implemented as a long-running service; Spark writes staging, then an idempotent upsert merges silver. See [docs/silver-consumer.md](docs/silver-consumer.md) |
 | Historical bronze ingest | Implemented: auto one-shot `dlt` on compose up + `bronze_ingest` Dagster asset, state volume, existing-date skip, daily schedule STOPPED |
 | Parquet analytical storage | Implemented: versioned Parquet snapshots, daily 03:30 ET schedule, retention 7, manifest, replay; see [docs/parquet_storage.md](docs/parquet_storage.md) |
-| Serving SQL/API | Implemented: `gold/ddl/007_serving.sql`, FastAPI `serving/api`, 5+ read-only endpoints; see [docs/serving_api.md](docs/serving_api.md) |
+| Serving SQL/API | Implemented: `gold/ddl/007_serving.sql`, FastAPI `serving/api`, 20+ read-only endpoints; see [docs/serving_api.md](docs/serving_api.md) |
 | Batch inference | Implemented: `ml/batch_inference.py`, Dagster `batch_inference`, `model_predictions.status/error/inference_run_id`; v3 inference verified |
-| Tests | 30 unit tests, 42% coverage for batch/ML modules; see [docs/test_report.md](docs/test_report.md) |
-| Data quality automation | GX staging gate + daily 05:00 ET `data_quality_audit`; reports in `quality/reports/`; see [docs/data_quality.md](docs/data_quality.md) |
+| Tests | 76 pytest cases (API, RBAC, consumer, quality, quarantine, run-log, observability); `pytest tests/ --ignore=tests/test_train_helpers.py` |
+| Data quality automation | GX staging gate + daily 05:00 ET `data_quality_audit`; 32 custom checks; **row-level quarantine** to `public.data_quality_quarantine`; see [docs/data_quality.md](docs/data_quality.md) |
 | Batch contract, quality gate, lineage | Implemented: `docs/batch_contract.md`, custom checks + Great Expectations staging gate, `public.data_quality_runs`, `public.pipeline_runs`. See [docs/great_expectations.md](docs/great_expectations.md) |
-| Dagster assets, jobs, schedules | Weekly retrain + daily batch refresh schedules implemented; both **STOPPED** until live 2026 data exists |
+| Dagster assets, jobs, schedules | 7 assets, 5 jobs, 5 schedules; weekly retrain + batch refresh **STOPPED** until live data volume justifies them |
 | MLflow tracking | Implemented (healthy; Postgres backend, SeaweedFS artifacts) |
-| dlt pipelines | Placeholder (image only) |
+| dlt pipelines | Implemented: 2020 archive ingest + live WMATA and TomTom pollers |
 | ML training / MLflow experiments | Implemented; M2/M3/v3 logged, champion v1, v3 experiment with `route_categories.json`; see [docs/f11_report.md](docs/f11_report.md) |
 | Weekly retraining | Implemented in [docs/retraining.md](docs/retraining.md); incremental gold + MLflow promotion gate |
-| Inference service | Commented out in `compose.dev.yaml` |
-| Dashboard backend / frontend | Commented out; source not present |
+| Inference service | Implemented: `stream-inference` (event-driven, 30 s fallback) + batch inference; auto-bootstrap `@champion` if registry empty |
+| Dashboard backend / frontend | Implemented: MetroPulse DC (5 pages) served by `serving-api`, SSE live updates |
 | Great Expectations suites | Implemented: GX 1.25 staging gate, Data Docs, JSON report |
-| Health monitor | Code fixed (valid Postgres helpers, project-specific checks); service commented out |
+| Health monitor | Implemented: 27 probes, `/api/monitoring/*`, Telegram relay, `POST /api/monitoring/test-alert` |
+| Security (RBAC + audit) | Implemented: 3 roles, `401`/`403` tests, audit log endpoint; see [docs/security_audit.md](docs/security_audit.md) |
+| Backup / restore / HA drills | Implemented & verified: `tools/backup.sh`, `tools/restore.sh`, failover drill; see [docs/recovery_runbook.md](docs/recovery_runbook.md) |
+| Benchmarking | Implemented: `tools/benchmark.py` + `docs/benchmark_results.csv` + [docs/benchmark.md](docs/benchmark.md) |
+| Architecture Decision Records | `docs/adr/ADR-01…ADR-05` + `ADR-07` |
+| Evidence index | [docs/evidence_matrix.md](docs/evidence_matrix.md) — F-01..F-20 → code → proof |
 | Caddy reverse proxy | Config placeholder, no service |
 
 ---
@@ -631,6 +697,11 @@ Step 3 requires the AWS CLI (or any S3 client). Deleting the object should also 
 
 | Symptom | Cause / fix |
 |---------|-------------|
+| Dashboard shows **"Tidak dapat memuat data"** | Key belum diisi/kedaluwarsa. Klik **Access Role → Sign In**, tempel `grep ^API_OPERATOR_KEY .env`. Atau buka `http://localhost:18000/?api_key=<key>`. |
+| Dashboard kosong tanpa pesan (0 routes, semua `—`) | Halaman lama dari cache. Hard refresh (`Ctrl+Shift+R`); HTML kini dikirim dengan `Cache-Control: no-cache` dan `app.js?v=N` naik tiap rilis. |
+| Preset **2020** kosong | Data arsip hanya `2020-01-06`. Preset memakai `GET /v1/coverage`; jalankan `python3 tools/backfill_bronze.py --limit N` untuk menambah hari arsip. |
+| Data Quality menampilkan `fail` untuk `ddot_*` | DDOT GeoJSON belum di-ingest; check kini berstatus `skipped`. Ingest ke `s3://traffic/ddot/` untuk mengaktifkan. |
+| `dead tuples` Gold terus naik | Upsert berkala; jalankan `./tools/maintenance.sh` (VACUUM + audit). |
 | `nats` container restarts or is unhealthy | Use the `-alpine3.22` tag; the scratch image has no shell or `wget` for the healthcheck. |
 | SeaweedFS healthcheck fails | `-ip.bind=0.0.0.0` must be set so `127.0.0.1:9333` responds inside the container. |
 | `seaweedfs-bridge` returns `503` | NATS is down or the stream does not exist yet; check `nats-init` logs. |

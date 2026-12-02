@@ -11,7 +11,7 @@
     rel="stylesheet"
   />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=15" />
+  <link rel="stylesheet" href="/static/styles.css?v=16" />
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 </head>
@@ -545,6 +545,7 @@
          ===================================================================== -->
     <div class="main-area">
       <main class="content-wrap">
+        <div class="ops-restricted-banner" id="data-load-error" style="display:none"></div>
         <!-- =================================================================
              PAGE 1: EXECUTIVE PULSE (/)
              ================================================================= -->
@@ -1446,6 +1447,7 @@
               <div class="card-head">
                 <div class="card-title">Access Control &amp; Operations (<span class="mono">Admin Only</span>)</div>
                 <div class="ops-chip-wrap">
+                  <button class="btn" id="ops-admin-test-alert-btn" type="button">Send Test Alert</button>
                   <button class="btn" id="admin-export-csv-btn" type="button">
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                     <span>Export Predictions CSV</span>
@@ -1500,6 +1502,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=15"></script>
+  <script src="/static/app.js?v=16"></script>
 </body>
 </html>

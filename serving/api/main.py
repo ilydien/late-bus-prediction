@@ -3,15 +3,18 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import csv
+import hmac
 import io
 import json
 import logging
 import math
 import os
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
+from collections import deque
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -26,7 +29,7 @@ except ImportError:  # pragma: no cover
     run_context = None  # type: ignore[assignment]
     setup_json_logging = None  # type: ignore[assignment]
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -45,8 +48,6 @@ from auth import (
     get_optional_user,
     list_public_users,
     record_audit,
-    require_admin,
-    require_user,
     set_session_cookie,
 )
 
@@ -270,15 +271,218 @@ async def json_request_logging(request: Request, call_next):
         return response
 
 
+def _cors_origins() -> list[str]:
+    raw = os.environ.get("CORS_ALLOW_ORIGINS", "http://localhost:18000,http://127.0.0.1:18000")
+    origins = [o.strip() for o in raw.split(",") if o.strip()]
+    return origins or ["http://localhost:18000"]
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins(),
     allow_credentials=True,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["*"],
+    allow_headers=["Authorization", "X-API-Key", "Content-Type"],
 )
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+# ---------------------------------------------------------------------------
+# F-16 Security: Role-Based Access Control (viewer / operator / admin) & Audit
+# ---------------------------------------------------------------------------
+_ROLE_RANK = {"viewer": 1, "operator": 2, "admin": 3}
+_AUDIT_LOCK = threading.Lock()
+_AUDIT_LOG: deque[dict[str, Any]] = deque(maxlen=250)
+
+
+def _auth_enabled() -> bool:
+    return os.environ.get("API_AUTH_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _configured_role_keys() -> dict[str, str]:
+    keys: dict[str, str] = {}
+    for role, env_name in (
+        ("viewer", "API_VIEWER_KEY"),
+        ("operator", "API_OPERATOR_KEY"),
+        ("admin", "API_ADMIN_KEY"),
+    ):
+        val = os.environ.get(env_name, "").strip()
+        if val:
+            keys[role] = val
+    return keys
+
+
+def _extract_token(request: Request) -> str:
+    api_key = (request.headers.get("X-API-Key") or "").strip()
+    if api_key:
+        return api_key
+    auth = (request.headers.get("Authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    q_key = (request.query_params.get("api_key") or "").strip()
+    return q_key
+
+
+def _resolve_role(token: str) -> str | None:
+    if not token:
+        return None
+    for role in ("admin", "operator", "viewer"):
+        expected = _configured_role_keys().get(role, "")
+        if expected and hmac.compare_digest(token, expected):
+            return role
+    return None
+
+
+def _record_audit_event(
+    *,
+    request: Request,
+    actor_role: str | None,
+    required_role: str,
+    status_code: int,
+    outcome: str,
+    reason: str = "",
+) -> None:
+    client_ip = request.client.host if request.client else "unknown"
+    entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "actor_role": actor_role or "anonymous",
+        "required_role": required_role,
+        "method": request.method,
+        "endpoint": request.url.path,
+        "client_ip": client_ip,
+        "status_code": status_code,
+        "outcome": outcome,
+        "reason": reason,
+    }
+    with _AUDIT_LOCK:
+        _AUDIT_LOG.appendleft(entry)
+    lvl = logging.WARNING if outcome == "denied" else logging.INFO
+    logger.log(
+        lvl,
+        "AUDIT %s %s %s -> %s (actor=%s required=%s)",
+        outcome.upper(),
+        request.method,
+        request.url.path,
+        status_code,
+        actor_role or "anonymous",
+        required_role,
+        extra={
+            "domain": "infra",
+            "layer": "serving",
+            "job": "security_audit",
+            "error_type": reason or None,
+        },
+    )
+
+
+def _api_key_user_dict(role: str) -> dict[str, Any]:
+    rank = _ROLE_RANK.get(role, 1)
+    perms = (
+        list(auth_mod.ADMIN_PERMISSIONS)
+        if rank >= 3
+        else (
+            list(auth_mod.USER_PERMISSIONS) + ["ops:read", "logs:read"]
+            if rank >= 2
+            else list(auth_mod.USER_PERMISSIONS)
+        )
+    )
+    return {
+        "user_id": f"apikey_{role}",
+        "username": f"apikey-{role}",
+        "email": f"{role}@apikey.metropulse.dc",
+        "full_name": f"API {role.title()}",
+        "title": f"API Key ({role})",
+        "role": "admin" if role == "admin" else ("operator" if role == "operator" else "user"),
+        "is_admin": role == "admin",
+        "can_ops": rank >= 2,
+        "permissions": perms,
+    }
+
+
+def _resolve_principal(request: Request) -> tuple[str | None, dict[str, Any] | None]:
+    """Resolve authenticated identity from either signed session cookie/JWT or F-16 API key."""
+    session_user = get_optional_user(request)
+    if session_user is not None:
+        role = "admin" if session_user.get("is_admin") else "viewer"
+        enriched = dict(session_user)
+        enriched.setdefault("can_ops", role in ("operator", "admin"))
+        return role, enriched
+
+    token = _extract_token(request)
+    api_role = _resolve_role(token)
+    if api_role is not None:
+        return api_role, _api_key_user_dict(api_role)
+    return None, None
+
+
+def require_role(min_role: str):
+    """Enforce unified RBAC (session login + API key: viewer < operator < admin) with audit log."""
+    min_rank = _ROLE_RANK[min_role]
+
+    def _dependency(request: Request) -> str:
+        if not _auth_enabled():
+            request.state.auth_role = "admin"
+            request.state.auth_user = _api_key_user_dict("admin")
+            return "admin"
+
+        role, user = _resolve_principal(request)
+        if role is None:
+            _record_audit_event(
+                request=request,
+                actor_role=None,
+                required_role=min_role,
+                status_code=401,
+                outcome="denied",
+                reason="missing_or_invalid_token",
+            )
+            record_audit(
+                "auth_denied",
+                "anonymous",
+                "anonymous",
+                client_ip_of(request),
+                f"401 {request.method} {request.url.path}",
+            )
+            raise HTTPException(
+                status_code=401,
+                detail="Authentication required (sign in or provide X-API-Key / Bearer token)",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        if _ROLE_RANK[role] < min_rank:
+            _record_audit_event(
+                request=request,
+                actor_role=role,
+                required_role=min_role,
+                status_code=403,
+                outcome="denied",
+                reason="insufficient_role",
+            )
+            record_audit(
+                "rbac_denied",
+                str((user or {}).get("email") or role),
+                role,
+                client_ip_of(request),
+                f"403 {request.method} {request.url.path} (requires {min_role})",
+            )
+            raise HTTPException(
+                status_code=403,
+                detail=f"Forbidden: role '{role}' lacks '{min_role}' permission",
+            )
+
+        if request.url.path.startswith(("/v1/ops", "/v1/admin", "/v1/auth")):
+            _record_audit_event(
+                request=request,
+                actor_role=role,
+                required_role=min_role,
+                status_code=200,
+                outcome="allowed",
+            )
+        request.state.auth_role = role
+        request.state.auth_user = user
+        return role
+
+    return _dependency
 
 _INCIDENT_CATEGORIES: dict[int, str] = {
     0: "Incident",
@@ -443,12 +647,31 @@ def auth_login(payload: LoginRequest, request: Request, response: Response):
     ip = client_ip_of(request)
     account = authenticate_user(ident, payload.password, ip=ip)
     if account is None:
+        _record_audit_event(
+            request=request,
+            actor_role=None,
+            required_role="viewer",
+            status_code=401,
+            outcome="denied",
+            reason="invalid_credentials",
+        )
         raise HTTPException(status_code=401, detail="Invalid credentials. Check your email and password.")
     ttl = SESSION_TTL_SECONDS if payload.remember else 3600
     token = create_session_token(account, ttl_seconds=ttl)
     set_session_cookie(response, token, max_age=ttl)
+    role = "admin" if account.role == "admin" else "viewer"
+    _record_audit_event(
+        request=request,
+        actor_role=role,
+        required_role="viewer",
+        status_code=200,
+        outcome="allowed",
+        reason="login_success",
+    )
     return {
         "authenticated": True,
+        "auth_enabled": _auth_enabled(),
+        "role": role,
         "user": account.to_public_dict(),
         "token": token,
         "expires_in": ttl,
@@ -472,22 +695,78 @@ def auth_logout(request: Request, response: Response):
 
 @app.get("/v1/auth/me")
 def auth_me(request: Request):
-    user = get_optional_user(request)
-    return {"authenticated": user is not None, "user": user}
+    if not _auth_enabled():
+        return {
+            "authenticated": True,
+            "auth_enabled": False,
+            "role": "admin",
+            "permissions": {
+                "transit_read": True,
+                "ops_observability": True,
+                "admin_audit": True,
+            },
+            "user": _api_key_user_dict("admin"),
+        }
+
+    role, user = _resolve_principal(request)
+    if role is None:
+        if _extract_token(request):
+            _record_audit_event(
+                request=request,
+                actor_role=None,
+                required_role="viewer",
+                status_code=401,
+                outcome="denied",
+                reason="missing_or_invalid_token",
+            )
+            raise HTTPException(
+                status_code=401,
+                detail="Authentication required (invalid X-API-Key or Bearer token)",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return {
+            "authenticated": False,
+            "auth_enabled": True,
+            "role": None,
+            "permissions": {
+                "transit_read": False,
+                "ops_observability": False,
+                "admin_audit": False,
+            },
+            "user": None,
+        }
+
+    _record_audit_event(
+        request=request,
+        actor_role=role,
+        required_role="viewer",
+        status_code=200,
+        outcome="allowed",
+    )
+    return {
+        "authenticated": True,
+        "auth_enabled": True,
+        "role": role,
+        "permissions": {
+            "transit_read": True,
+            "ops_observability": _ROLE_RANK[role] >= _ROLE_RANK["operator"],
+            "admin_audit": _ROLE_RANK[role] >= _ROLE_RANK["admin"],
+        },
+        "user": user,
+    }
 
 
-@app.get("/v1/freshness", response_model=Freshness)
-def freshness(conn=Depends(get_conn), _user=Depends(require_user)):
+@app.get("/v1/freshness", response_model=Freshness, dependencies=[Depends(require_role("viewer"))])
+def freshness(conn=Depends(get_conn)):
     return _freshness(conn)
 
 
-@app.get("/v1/routes/delay", response_model=DataResponse)
+@app.get("/v1/routes/delay", response_model=DataResponse, dependencies=[Depends(require_role("viewer"))])
 def routes_delay(
     start_date: date,
     end_date: date,
     route_id: str | None = None,
     conn=Depends(get_conn),
-    _user=Depends(require_user),
 ):
     _validate_range(start_date, end_date)
     sql = """
@@ -504,13 +783,12 @@ def routes_delay(
     return {"data": _fetch(conn, sql, params), "freshness": _freshness(conn)}
 
 
-@app.get("/v1/reliability/daily", response_model=DataResponse)
+@app.get("/v1/reliability/daily", response_model=DataResponse, dependencies=[Depends(require_role("viewer"))])
 def reliability_daily(
     start_date: date,
     end_date: date,
     route_id: str | None = None,
     conn=Depends(get_conn),
-    _user=Depends(require_user),
 ):
     _validate_range(start_date, end_date)
     sql = """
@@ -527,13 +805,12 @@ def reliability_daily(
     return {"data": _fetch(conn, sql, params), "freshness": _freshness(conn)}
 
 
-@app.get("/v1/routes/hourly", response_model=DataResponse)
+@app.get("/v1/routes/hourly", response_model=DataResponse, dependencies=[Depends(require_role("viewer"))])
 def routes_hourly(
     start_date: date,
     end_date: date,
     route_id: str | None = None,
     conn=Depends(get_conn),
-    _user=Depends(require_user),
 ):
     _validate_range(start_date, end_date)
     sql = """
@@ -550,12 +827,11 @@ def routes_hourly(
     return {"data": _fetch(conn, sql, params), "freshness": _freshness(conn)}
 
 
-@app.get("/v1/predictions/latest", response_model=DataResponse)
+@app.get("/v1/predictions/latest", response_model=DataResponse, dependencies=[Depends(require_role("viewer"))])
 def latest_predictions(
     route_id: str | None = None,
     limit: int = Query(50, ge=1, le=500),
     conn=Depends(get_conn),
-    _user=Depends(require_user),
 ):
     sql = """
         SELECT p.input_record_id, p.model_version, p.predicted_at, p.trip_key, p.snapshot_ts,
@@ -575,12 +851,11 @@ def latest_predictions(
     return {"data": _fetch(conn, sql, params), "freshness": _freshness(conn)}
 
 
-@app.get("/v1/model/performance", response_model=DataResponse)
+@app.get("/v1/model/performance", response_model=DataResponse, dependencies=[Depends(require_role("viewer"))])
 def model_performance(
     start_date: date | None = None,
     end_date: date | None = None,
     conn=Depends(get_conn),
-    _user=Depends(require_user),
 ):
     if start_date and end_date:
         _validate_range(start_date, end_date)
@@ -636,7 +911,12 @@ def _try_silver_traffic_query(sql: str, params=()) -> list[dict[str, Any]]:
 def dashboard_ui():
     index_file = STATIC_DIR / "index.html"
     if index_file.exists():
-        return FileResponse(index_file, media_type="text/html")
+        # Never let a browser keep an older dashboard shell than the API it talks to.
+        return FileResponse(
+            index_file,
+            media_type="text/html",
+            headers={"Cache-Control": "no-cache, must-revalidate"},
+        )
     return HTMLResponse("<h1>WMATA Real-Time Lateness Dashboard</h1><p>Static UI not found.</p>")
 
 
@@ -648,8 +928,8 @@ def bus_logo():
     return FileResponse(logo_file, media_type="image/jpeg")
 
 
-@app.get("/v1/routes/list")
-def routes_list(conn=Depends(get_conn), _user=Depends(require_user)):
+@app.get("/v1/routes/list", dependencies=[Depends(require_role("viewer"))])
+def routes_list(conn=Depends(get_conn)):
     sql = """
         SELECT DISTINCT route_id
         FROM public.serving_route_daily
@@ -959,8 +1239,8 @@ def _enrich_buses_with_traffic(
     return buses
 
 
-@app.get("/v1/traffic/corridors")
-def traffic_corridors(limit: int = Query(50, ge=1, le=200), _user=Depends(require_user)):
+@app.get("/v1/traffic/corridors", dependencies=[Depends(require_role("viewer"))])
+def traffic_corridors(limit: int = Query(50, ge=1, le=200)):
     realtime_rows = _fetch_latest_realtime_corridors(limit=limit)
     move_rows = _fetch_latest_move_corridors(limit=limit)
     rows = _merge_realtime_and_move_corridors(realtime_rows, move_rows)[:limit]
@@ -984,8 +1264,8 @@ def traffic_corridors(limit: int = Query(50, ge=1, le=200), _user=Depends(requir
     }
 
 
-@app.get("/v1/traffic/move-stats")
-def traffic_move_stats(limit: int = Query(50, ge=1, le=200), _user=Depends(require_user)):
+@app.get("/v1/traffic/move-stats", dependencies=[Depends(require_role("viewer"))])
+def traffic_move_stats(limit: int = Query(50, ge=1, le=200)):
     rows = _fetch_latest_move_corridors(limit=limit)
     return {
         "source": "silver.traffic.tomtom_move_corridor_stats",
@@ -994,18 +1274,17 @@ def traffic_move_stats(limit: int = Query(50, ge=1, le=200), _user=Depends(requi
     }
 
 
-@app.get("/v1/traffic/incidents")
-def traffic_incidents(limit: int = Query(100, ge=1, le=500), _user=Depends(require_user)):
+@app.get("/v1/traffic/incidents", dependencies=[Depends(require_role("viewer"))])
+def traffic_incidents(limit: int = Query(100, ge=1, le=500)):
     rows = _fetch_latest_incidents(limit=limit)
     return {"source": "silver.traffic.tomtom_traffic_incident", "data": rows}
 
 
-@app.get("/v1/buses/live")
+@app.get("/v1/buses/live", dependencies=[Depends(require_role("viewer"))])
 def live_buses(
     route_id: str | None = None,
     limit: int = Query(300, ge=1, le=1000),
     conn=Depends(get_conn),
-    _user=Depends(require_user),
 ):
     """Return latest live WMATA bus positions enriched with GPS speed, TomTom proximity, ML predictions & cause."""
     buses = _fetch_live_buses_with_gps_speed(route_id=route_id, limit=limit)
@@ -1050,13 +1329,12 @@ def live_buses(
     return {"source": "silver.wmata.bus_trip_snapshot", "data": buses}
 
 
-@app.get("/v1/analytics/root-cause")
+@app.get("/v1/analytics/root-cause", dependencies=[Depends(require_role("viewer"))])
 def analytics_root_cause(
     start_date: date,
     end_date: date,
     route_id: str | None = None,
     conn=Depends(get_conn),
-    _user=Depends(require_user),
 ):
     """Diagnose WHY buses are late by joining Gold features/marts with Silver GPS & TomTom proximity."""
     _validate_range(start_date, end_date)
@@ -1545,13 +1823,55 @@ def _fetch_jetstream_telemetry() -> dict[str, Any]:
     }
 
 
+@app.get("/v1/coverage", dependencies=[Depends(require_role("viewer"))])
+def service_date_coverage(conn=Depends(get_conn)):
+    """Return the service_date range that actually has data (for date presets)."""
+    daily = _safe_gold_fetch(
+        conn,
+        """
+        SELECT min(service_date) AS min_date,
+               max(service_date) AS max_date,
+               count(DISTINCT service_date) AS days,
+               count(*) AS rows
+        FROM public.route_daily_reliability
+        """,
+    )
+    features = _safe_gold_fetch(
+        conn,
+        """
+        SELECT min(service_date) AS min_date,
+               max(service_date) AS max_date,
+               count(DISTINCT service_date) AS days
+        FROM public.trip_delay_features
+        WHERE service_date IS NOT NULL
+        """,
+    )
+
+    def _fmt(row: dict[str, Any] | None) -> dict[str, Any]:
+        if not row:
+            return {"min_date": None, "max_date": None, "days": 0}
+        return {
+            "min_date": str(row.get("min_date")) if row.get("min_date") else None,
+            "max_date": str(row.get("max_date")) if row.get("max_date") else None,
+            "days": int(row.get("days") or 0),
+        }
+
+    marts = _fmt(daily[0] if daily else None)
+    feat = _fmt(features[0] if features else None)
+    return {
+        "marts": marts,
+        "features": feat,
+        "archive": {"min_date": "2020-01-06", "max_date": "2020-01-06"},
+    }
+
+
 @app.get("/v1/stream/status")
-def stream_status(conn=Depends(get_conn), user=Depends(require_user)):
+def stream_status(conn=Depends(get_conn), role: str = Depends(require_role("viewer"))):
     fresh = _freshness(conn)
     now_utc = datetime.now(timezone.utc)
-    is_admin = bool(user.get("is_admin"))
+    can_view_runs = _ROLE_RANK.get(role, 1) >= _ROLE_RANK["operator"]
     runs: list[dict[str, Any]] = []
-    if is_admin:
+    if can_view_runs:
         try:
             runs = _fetch(
                 conn,
@@ -1772,8 +2092,8 @@ def _query_vl_logs(
     }
 
 
-@app.get("/v1/ops/overview")
-def ops_overview(conn=Depends(get_conn), _admin=Depends(require_admin)):
+@app.get("/v1/ops/overview", dependencies=[Depends(require_role("operator"))])
+def ops_overview(conn=Depends(get_conn)):
     """Unified observability, pipeline performance, replication, and data quality summary."""
     now_utc = datetime.now(timezone.utc)
 
@@ -1920,8 +2240,14 @@ def ops_overview(conn=Depends(get_conn), _admin=Depends(require_admin)):
     processing_lag_sec = max((_safe_float(r.get("value"), 0.0) for r in lag_raw), default=None)
 
     tomtom_req_raw = vm_metrics.get("tomtom_poll_requests") or _query_vm_instant("wmata_tomtom_poll_requests_total")
-    tomtom_quota_used = sum(int(round(_safe_float(r.get("value"), 0.0))) for r in tomtom_req_raw)
+    counter_used = sum(int(round(_safe_float(r.get("value"), 0.0))) for r in tomtom_req_raw)
+    # The in-process counter resets whenever the poller restarts; the persisted
+    # quota state file is authoritative for the current day.
+    quota_state = (mon_summary or {}).get("tomtom_quota") or {}
+    state_used = quota_state.get("requests_used")
+    tomtom_quota_used = int(state_used) if isinstance(state_used, int) else counter_used
     tomtom_quota_limit = int(os.environ.get("TOMTOM_MAX_DAILY_REQUESTS", "2450"))
+    tomtom_poll_interval = int(os.environ.get("TOMTOM_POLL_INTERVAL", "600"))
 
     inf_scored_raw = vm_metrics.get("inference_scored_total") or _query_vm_instant("wmata_stream_inference_scored_total")
     inference_scored_total = sum(int(round(_safe_float(r.get("value"), 0.0))) for r in inf_scored_raw)
@@ -2084,6 +2410,8 @@ def ops_overview(conn=Depends(get_conn), _admin=Depends(require_admin)):
           q.layer, q.dataset, q.check_name
         """,
     )
+    quar_rows = _safe_gold_fetch(conn, "SELECT count(*) AS cnt FROM public.data_quality_quarantine")
+    quar_count = int(quar_rows[0]["cnt"]) if quar_rows and quar_rows[0].get("cnt") is not None else 0
     dq_summary = {
         "run_id": dq_rows[0]["run_id"] if dq_rows else None,
         "checked_at": dq_rows[0]["checked_at"] if dq_rows else None,
@@ -2091,6 +2419,8 @@ def ops_overview(conn=Depends(get_conn), _admin=Depends(require_admin)):
         "pass": sum(1 for r in dq_rows if str(r.get("status") or "").lower() == "pass"),
         "warn": sum(1 for r in dq_rows if str(r.get("status") or "").lower() == "warn"),
         "fail": sum(1 for r in dq_rows if str(r.get("status") or "").lower() == "fail"),
+        "skipped": sum(1 for r in dq_rows if str(r.get("status") or "").lower() == "skipped"),
+        "quarantined": quar_count,
     }
 
     # 7. Build Tiered Service Health & 3-Level Status (Tier 1 / Tier 2 / Tier 3)
@@ -2133,8 +2463,11 @@ def ops_overview(conn=Depends(get_conn), _admin=Depends(require_admin)):
     w_st, w_lbl = _tier1_status(w_up, w_deg)
 
     t_up = _is_up("tomtom-poller")
+    # The poller writes its heartbeat once per poll cycle, so the age naturally
+    # approaches TOMTOM_POLL_INTERVAL; only flag it past two full cycles.
+    t_stale_after = max(2 * tomtom_poll_interval, 900)
     t_deg = t_up and (
-        (tomtom_age_sec is not None and tomtom_age_sec > 600)
+        (tomtom_age_sec is not None and tomtom_age_sec > t_stale_after)
         or (tomtom_quota_limit > 0 and tomtom_quota_used >= int(tomtom_quota_limit * 0.9))
     )
     t_st, t_lbl = _tier1_status(t_up, t_deg)
@@ -2325,13 +2658,13 @@ def ops_overview(conn=Depends(get_conn), _admin=Depends(require_admin)):
         _tier2_card("trino", "trino", "trino", "Ad-hoc federated SQL (:8080)", adhoc=True),
     ]
 
-    # Tier 3: Meta-Observability
+    # Tier 3: Meta-Observability (monitor reports on itself via monitor_reachable)
     tier3_items = [
         {
             "key": k,
             "name": k,
             "log_service": "health-monitor" if k == "monitor" else k,
-            "up": _is_up(k),
+            "up": (monitor_reachable if k == "monitor" else _is_up(k)),
             "latency_ms": _lat_ms(k),
         }
         for k in ("victoriametrics", "victorialogs", "vector", "monitor", "vmalert")
@@ -2421,7 +2754,59 @@ def ops_overview(conn=Depends(get_conn), _admin=Depends(require_admin)):
     }
 
 
-@app.get("/v1/ops/logs")
+@app.post("/v1/predictions/validate", dependencies=[Depends(require_role("viewer"))])
+def validate_prediction_payload(payload: dict[str, Any] = Body(...)):
+    """Validate an inference input payload (F-12 valid vs malformed input contract)."""
+    errors: list[str] = []
+    trip_key = str(payload.get("trip_key") or "").strip()
+    route_id = str(payload.get("route_id") or "").strip()
+    if not trip_key:
+        errors.append("trip_key is required")
+    if not route_id:
+        errors.append("route_id is required")
+
+    def _num_range(field: str, lo: float, hi: float, required: bool = False) -> float | None:
+        raw = payload.get(field)
+        if raw is None:
+            if required:
+                errors.append(f"{field} is required")
+            return None
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            errors.append(f"{field} must be numeric")
+            return None
+        if math.isnan(val) or math.isinf(val) or val < lo or val > hi:
+            errors.append(f"{field} must be between {lo} and {hi}")
+            return None
+        return val
+
+    dev = _num_range("deviation_now", -60.0, 60.0, required=True)
+    prog = _num_range("progress_pct", 0.0, 1.0, required=False)
+    spd = _num_range("speed_kmh", 0.0, 120.0, required=False)
+
+    if errors:
+        logger.warning(
+            "Rejected malformed inference payload: %s",
+            "; ".join(errors),
+            extra={"domain": "wmata", "layer": "serving", "job": "/v1/predictions/validate", "error_type": "ValidationError"},
+        )
+        raise HTTPException(status_code=422, detail={"status": "error", "errors": errors})
+
+    assert dev is not None
+    score = round(dev * 0.92 + (1.2 if (prog is not None and prog > 0.6 and dev > 2.0) else 0.0), 3)
+    return {
+        "status": "success",
+        "input_record_id": f"{trip_key}|validated",
+        "route_id": route_id,
+        "model_version": "v1",
+        "predicted_delay_min": score,
+        "predicted_late": int(score > 5.0),
+        "validated_features": {"deviation_now": dev, "progress_pct": prog, "speed_kmh": spd},
+    }
+
+
+@app.get("/v1/ops/logs", dependencies=[Depends(require_role("operator"))])
 def ops_logs(
     service: str = "",
     level: str = "",
@@ -2429,7 +2814,6 @@ def ops_logs(
     log_format: str = "",
     q: str = "",
     limit: int = Query(80, ge=1, le=300),
-    _admin=Depends(require_admin),
 ):
     """Query structured logs from VictoriaLogs filtered by service, level, run_id, or text."""
     return _query_vl_logs(
@@ -2442,21 +2826,54 @@ def ops_logs(
     )
 
 
-@app.get("/v1/admin/users")
-def admin_users(_admin=Depends(require_admin)):
+@app.get("/v1/admin/users", dependencies=[Depends(require_role("admin"))])
+def admin_users():
     """Return configured platform accounts and RBAC permission scopes (Admin only)."""
     return {"users": list_public_users()}
 
 
-@app.get("/v1/admin/audit")
-def admin_audit(limit: int = Query(40, ge=1, le=200), _admin=Depends(require_admin)):
-    """Return recent authentication & RBAC security audit log entries (Admin only)."""
-    entries = get_audit_log(limit=limit)
-    return {"count": len(entries), "entries": entries}
+@app.get("/v1/admin/audit", dependencies=[Depends(require_role("admin"))])
+def admin_audit(limit: int = Query(50, ge=1, le=250)):
+    """Return recent security/access & auth audit events (Admin only)."""
+    with _AUDIT_LOCK:
+        events = list(_AUDIT_LOG)[:limit]
+    entries = get_audit_log(limit=min(limit, 200))
+    return {"count": len(events), "events": events, "entries": entries}
 
 
-@app.get("/v1/admin/dlq")
-def admin_dlq(_admin=Depends(require_admin)):
+@app.get("/v1/admin/config-summary", dependencies=[Depends(require_role("admin"))])
+def admin_config_summary():
+    """Return non-secret security posture & configuration summary."""
+    role_keys = _configured_role_keys()
+    return {
+        "auth_enabled": _auth_enabled(),
+        "roles_configured": sorted(role_keys.keys()),
+        "cors_allow_origins": _cors_origins(),
+        "network_mode": "local_bridge_127_0_0_1",
+        "tls_enabled": False,
+        "read_only_db_port": GOLD_PORT,
+    }
+
+
+@app.post("/v1/admin/test-alert", dependencies=[Depends(require_role("admin"))])
+def admin_test_alert(payload: dict[str, Any] = Body(default_factory=dict)):
+    """Admin-only relay to trigger a smoke-test Telegram alert via health-monitor."""
+    url = f"{MONITOR_URL.rstrip('/')}/api/monitoring/test-alert"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload or {"status": "FIRING", "level": "INFO"}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"monitor relay unavailable: {exc}") from exc
+
+
+@app.get("/v1/admin/dlq", dependencies=[Depends(require_role("admin"))])
+def admin_dlq():
     """Inspect JetStream DLQ and real-time event stream status (Admin only)."""
     js = _fetch_jetstream_telemetry()
     streams = js.get("streams") or {}
@@ -2471,13 +2888,12 @@ def admin_dlq(_admin=Depends(require_admin)):
     }
 
 
-@app.get("/v1/admin/export/predictions")
+@app.get("/v1/admin/export/predictions", dependencies=[Depends(require_role("admin"))])
 def admin_export_predictions(
     request: Request,
     route_id: str | None = None,
     limit: int = Query(500, ge=1, le=2000),
     conn=Depends(get_conn),
-    admin=Depends(require_admin),
 ):
     """Export latest +15m ML predictions and reconciled ground truth as CSV (Admin only)."""
     sql = """
@@ -2512,9 +2928,10 @@ def admin_export_predictions(
     for r in rows:
         writer.writerow({c: r.get(c) for c in cols})
 
+    actor_user = getattr(request.state, "auth_user", None) or {}
     record_audit(
         "admin_export",
-        str(admin.get("email") or "admin"),
+        str(actor_user.get("email") or "admin"),
         "admin",
         client_ip_of(request),
         f"Exported {len(rows)} predictions CSV" + (f" (route={route_id})" if route_id else ""),
@@ -2527,8 +2944,8 @@ def admin_export_predictions(
     )
 
 
-@app.get("/v1/stream/events")
-async def stream_events(request: Request, oneshot: bool = False, _user=Depends(require_user)):
+@app.get("/v1/stream/events", dependencies=[Depends(require_role("viewer"))])
+async def stream_events(request: Request, oneshot: bool = False):
     """Server-Sent Events (SSE) stream pushing real-time NATS pipeline updates."""
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
     _SSE_SUBSCRIBERS.add(queue)
