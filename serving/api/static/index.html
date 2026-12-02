@@ -11,7 +11,7 @@
     rel="stylesheet"
   />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=8" />
+  <link rel="stylesheet" href="/static/styles.css?v=10" />
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 </head>
@@ -99,6 +99,11 @@
           <button class="theme-btn active" id="theme-light-btn" type="button">&#9728; Daylight</button>
           <button class="theme-btn" id="theme-dark-btn" type="button">&#9790; Night</button>
         </div>
+
+        <button class="auth-role-btn" id="auth-status-btn" type="button" title="Configure API key &amp; RBAC role">
+          <span>Access Role</span>
+          <span class="badge neutral mono" id="auth-role-badge">Sign In</span>
+        </button>
       </div>
     </aside>
 
@@ -146,6 +151,7 @@
       </header>
 
       <main class="content-wrap">
+        <div class="ops-restricted-banner" id="data-load-error" style="display:none"></div>
         <!-- =================================================================
              PAGE 1: EXECUTIVE PULSE (/)
              ================================================================= -->
@@ -694,6 +700,10 @@
              ================================================================= -->
         <section class="page-view" id="page-pipeline">
           <!-- Ops Signal Strip (Tier 1, Tier 2, Alerts, Spock, Host GB/cores, Telegram) -->
+          <div class="ops-restricted-banner" id="ops-rbac-banner" style="display:none">
+            <span><strong>Restricted (403 Forbidden):</strong> Role <span class="mono" id="ops-rbac-cur-role">viewer</span> hanya dapat membaca metrik transit. Gunakan key <span class="mono">operator</span> atau <span class="mono">admin</span> untuk akses telemetry &amp; logs.</span>
+            <button class="btn" id="ops-rbac-switch-btn" type="button">Switch Key</button>
+          </div>
           <div class="signal-strip" id="ops-signal-strip">
             <div class="signal-items">
               <div class="signal-chip"><span class="k">Tier 1</span><span class="badge emerald" id="ops-tier1-summary">—</span></div>
@@ -1007,11 +1017,56 @@
               <pre class="ops-json-pre" id="ops-log-json-pre"></pre>
             </div>
           </div>
+
+          <!-- Admin-Only Security Audit Log (F-16) -->
+          <div class="card" id="ops-audit-card" style="display:none">
+            <div class="card-head">
+              <div class="card-title">Security Audit Log (<span class="mono">Admin Only</span>)</div>
+              <div class="ops-chip-wrap">
+                <button class="btn" id="ops-admin-test-alert-btn" type="button">Send Test Alert</button>
+                <button class="btn" id="ops-audit-refresh-btn" type="button">Refresh Audit</button>
+              </div>
+            </div>
+            <div class="table-scroll table-compact" style="max-height:220px">
+              <table>
+                <thead>
+                  <tr>
+                    <th>UTC</th>
+                    <th>Outcome</th>
+                    <th>Actor Role</th>
+                    <th>Method &amp; Endpoint</th>
+                    <th>Status</th>
+                    <th>Reason</th>
+                  </tr>
+                </thead>
+                <tbody id="ops-audit-tbody"></tbody>
+              </table>
+            </div>
+          </div>
         </section>
       </main>
     </div>
   </div>
 
-  <script src="/static/app.js?v=11"></script>
+  <!-- F-16 API Key / RBAC Sign-In Modal -->
+  <div class="auth-modal-backdrop" id="auth-modal" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+    <div class="auth-modal-card">
+      <div class="card-head">
+        <div class="card-title" id="auth-modal-title">MetroPulse DC Access Key (RBAC)</div>
+        <button class="btn" id="auth-modal-close" type="button">&times;</button>
+      </div>
+      <div style="font-size:12px;color:var(--text-secondary)">
+        Masukkan API key dari <span class="mono">.env</span> (<span class="mono">API_VIEWER_KEY</span>, <span class="mono">API_OPERATOR_KEY</span>, atau <span class="mono">API_ADMIN_KEY</span>).
+      </div>
+      <input type="password" id="auth-key-input" placeholder="wmata-admin-..." autocomplete="off" />
+      <div id="auth-modal-error" style="display:none;font-size:11.5px;color:var(--crimson);font-weight:600"></div>
+      <div class="ops-chip-wrap" style="justify-content:flex-end">
+        <button class="btn" id="auth-clear-btn" type="button">Clear Key</button>
+        <button class="btn btn-primary" id="auth-save-btn" type="button">Sign In</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=14"></script>
 </body>
 </html>

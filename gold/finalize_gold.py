@@ -67,6 +67,19 @@ def main() -> None:
         cols = ", ".join(COLS)
         updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in COLS if c not in ("trip_key", "snapshot_ts"))
         with conn.cursor() as cur:
+            # F-08 Row-level quarantine: isolate invalid staging rows before Gold merge
+            cur.execute(
+                """
+                SELECT to_regclass('public.data_quality_quarantine') IS NOT NULL
+                """
+            )
+            if cur.fetchone()[0]:
+                from quality.quarantine import quarantine_gold_staging
+
+                q_res = quarantine_gold_staging()
+                if q_res.get("quarantined_count"):
+                    print(f"quarantined={q_res['quarantined_count']} reasons={q_res['reasons']}", flush=True)
+
             cur.execute("SELECT count(*) FROM public.trip_delay_features_staging")
             staged = cur.fetchone()[0]
             if staged:

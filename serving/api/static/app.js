@@ -281,6 +281,13 @@
     logLiveTimer: null,
     selectedLogEntry: null,
     transitDataKey: null,
+    apiKey: (localStorage.getItem("metropulse_api_key") || "").trim(),
+    authRole: null,
+    opsForbidden: false,
+    authModalAutoOpened: false,
+    auditEvents: [],
+    coverage: null,
+    initialLoad: true,
 
     streamStatus: null,
     opsOverview: null,
@@ -355,14 +362,118 @@
     return null;
   }
 
-  async function fetchJsonOrNull(url) {
+  function authHeaders(extra = {}) {
+    const h = { ...extra };
+    if (state.apiKey) h["X-API-Key"] = state.apiKey;
+    return h;
+  }
+
+  function openAuthModal(errMsg = "") {
+    const modal = document.getElementById("auth-modal");
+    const inp = document.getElementById("auth-key-input");
+    const errEl = document.getElementById("auth-modal-error");
+    if (!modal) return;
+    if (inp) inp.value = state.apiKey || "";
+    if (errEl) {
+      if (errMsg) {
+        errEl.textContent = errMsg;
+        errEl.style.display = "block";
+      } else {
+        errEl.style.display = "none";
+      }
+    }
+    modal.classList.add("open");
+    if (inp) setTimeout(() => inp.focus(), 50);
+  }
+
+  function closeAuthModal() {
+    document.getElementById("auth-modal")?.classList.remove("open");
+  }
+
+  function updateAuthBadge() {
+    const badge = document.getElementById("auth-role-badge");
+    if (!badge) return;
+    if (!state.authRole) {
+      badge.className = "badge amber mono";
+      badge.textContent = "Sign In";
+    } else {
+      const r = state.authRole;
+      const cls = r === "admin" ? "indigo" : r === "operator" ? "emerald" : "sky";
+      badge.className = `badge ${cls} mono`;
+      badge.textContent = r.toUpperCase();
+    }
+  }
+
+  async function refreshAuthState() {
     try {
-      const res = await fetch(url);
-      if (!res.ok) return null;
-      return await res.json();
-    } catch (_e) {
+      const res = await fetch("/v1/auth/me", { headers: authHeaders() });
+      if (res.ok) {
+        const data = await res.json();
+        state.authRole = data.role || "viewer";
+        state.opsForbidden = false;
+        updateAuthBadge();
+        return true;
+      }
+      if (res.status === 401) {
+        state.authRole = null;
+        updateAuthBadge();
+        return false;
+      }
+    } catch (_e) {}
+    return false;
+  }
+
+  async function apiFetch(url, options = {}) {
+    try {
+      const res = await fetch(url, {
+        ...options,
+        headers: authHeaders(options.headers || {}),
+      });
+      let data = null;
+      try {
+        data = await res.json();
+      } catch (_e) {
+        data = null;
+      }
+      return { ok: res.ok, status: res.status, data };
+    } catch (err) {
+      return { ok: false, status: 0, data: null, error: err };
+    }
+  }
+
+  function handleUnauthorized(message) {
+    state.authRole = null;
+    state.apiKey = "";
+    state.opsForbidden = false;
+    localStorage.removeItem("metropulse_api_key");
+    updateAuthBadge();
+    setDataError("");
+    openAuthModal(message || "API key tidak valid atau belum diisi (401). Ambil key dari .env (API_VIEWER_KEY / API_OPERATOR_KEY / API_ADMIN_KEY).");
+  }
+
+  async function fetchJsonOrNull(url, options = {}) {
+    const res = await apiFetch(url, options);
+    if (res.ok) {
+      if (String(url).startsWith("/v1/ops")) state.opsForbidden = false;
+      return res.data;
+    }
+    if (res.status === 401) {
+      if (!state.authModalAutoOpened || state.apiKey) {
+        state.authModalAutoOpened = true;
+        handleUnauthorized();
+      }
       return null;
     }
+    if (res.status === 403 && String(url).startsWith("/v1/ops")) {
+      state.opsForbidden = true;
+      return null;
+    }
+    if (res.status === 0) {
+      console.warn(`Network error while calling ${url}`, res.error);
+    } else {
+      console.warn(`HTTP ${res.status} for ${url}`);
+    }
+    return null;
   }
 
   function destroyChart(key, canvasEl = null) {
@@ -1894,7 +2005,55 @@
     if (cur && known.has(cur)) sel.value = cur;
   }
 
+  function renderAdminAuditCard() {
+    const card = document.getElementById("ops-audit-card");
+    const tbody = document.getElementById("ops-audit-tbody");
+    if (!card || !tbody) return;
+    if (state.authRole !== "admin") {
+      card.style.display = "none";
+      return;
+    }
+    card.style.display = "flex";
+    const rows = state.auditEvents || [];
+    tbody.innerHTML = "";
+    if (rows.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">No audit events yet</td></tr>`;
+      return;
+    }
+    rows.forEach(ev => {
+      const out = String(ev.outcome || "allowed").toLowerCase();
+      const cls = out === "denied" ? "crimson" : "emerald";
+      const tsShort = String(ev.timestamp || "").replace("T", " ").slice(11, 19) || "—";
+      const tr = document.createElement("tr");
+      tr.innerHTML = `
+        <td class="mono" style="color:var(--text-secondary)">${escapeHtml(tsShort)}</td>
+        <td><span class="badge ${cls}">${escapeHtml(out.toUpperCase())}</span></td>
+        <td class="mono">${escapeHtml(ev.actor_role || "anonymous")}</td>
+        <td class="mono">${escapeHtml(`${ev.method || "GET"} ${ev.endpoint || ""}`)}</td>
+        <td class="mono">${escapeHtml(String(ev.status_code || ""))}</td>
+        <td class="mono" style="color:var(--text-muted)">${escapeHtml(ev.reason || "ok")}</td>
+      `;
+      tbody.appendChild(tr);
+    });
+  }
+
+  async function loadAdminAudit() {
+    if (state.authRole !== "admin") return;
+    const resp = await fetchJsonOrNull("/v1/admin/audit?limit=30");
+    if (resp && Array.isArray(resp.events)) {
+      state.auditEvents = resp.events;
+      renderAdminAuditCard();
+    }
+  }
+
   function renderPipelinePage() {
+    const rbacBanner = document.getElementById("ops-rbac-banner");
+    const rbacRoleEl = document.getElementById("ops-rbac-cur-role");
+    if (rbacBanner) {
+      rbacBanner.style.display = state.opsForbidden ? "flex" : "none";
+      if (rbacRoleEl) rbacRoleEl.textContent = state.authRole || "viewer";
+    }
+    renderAdminAuditCard();
     const st = state.streamStatus || {};
     const ops = state.opsOverview || {};
     const mon = ops.monitor || {};
@@ -2376,6 +2535,8 @@
           <span class="badge emerald">Pass ${dqSum.pass}</span>
           <span class="badge amber">Warn ${dqSum.warn}</span>
           <span class="badge ${dqSum.fail > 0 ? "crimson" : "neutral"}">Fail ${dqSum.fail}</span>
+          ${dqSum.skipped ? `<span class="badge neutral mono">Skipped ${dqSum.skipped}</span>` : ""}
+          ${dqSum.quarantined ? `<span class="badge crimson mono">Quarantined ${dqSum.quarantined}</span>` : ""}
         `;
       }
     }
@@ -2488,6 +2649,23 @@
     sel.value = cur;
   }
 
+  function setDataError(message) {
+    const el = document.getElementById("data-load-error");
+    if (!el) return;
+    if (!message) {
+      el.style.display = "none";
+      el.innerHTML = "";
+      return;
+    }
+    el.style.display = "flex";
+    el.innerHTML = `<span><strong>Tidak dapat memuat data.</strong> ${escapeHtml(message)}</span>
+      <button class="btn" id="data-load-retry" type="button">Coba lagi</button>`;
+    document.getElementById("data-load-retry")?.addEventListener("click", () => {
+      state.initialLoad = true;
+      loadDashboard(false);
+    });
+  }
+
   function syncDateInputsFromPreset(maxServiceDate) {
     if (!maxServiceDate) return;
     if (state.datePreset === "today") {
@@ -2497,8 +2675,11 @@
       document.getElementById("end-date").value = maxServiceDate;
       document.getElementById("start-date").value = shiftDateIso(maxServiceDate, -7);
     } else if (state.datePreset === "archive") {
-      document.getElementById("start-date").value = "2020-02-01";
-      document.getElementById("end-date").value = "2020-02-29";
+      const arc = (state.coverage && state.coverage.archive) || {};
+      const start = arc.min_date || "2020-01-06";
+      const end = arc.max_date || start;
+      document.getElementById("start-date").value = start;
+      document.getElementById("end-date").value = end;
     }
   }
 
@@ -2514,9 +2695,29 @@
     return `${startDate}|${endDate}|${state.routeId || ""}`;
   }
 
-  async function loadDashboard(zoomToBuses = false) {
-    if (document.hidden && !zoomToBuses) return;
+  async function loadDashboard(zoomToBuses = false, attempt = 1) {
+    // Background tabs skip routine refreshes, but the very first load must always run
+    // so a dashboard opened in an inactive tab is not left blank.
+    if (document.hidden && !zoomToBuses && !state.initialLoad) return;
+
     const streamResp = await fetchJsonOrNull("/v1/stream/status");
+    if (!streamResp) {
+      if (!state.apiKey) {
+        // No credential yet: the auth modal is the only useful next step.
+        setDataError("");
+        return;
+      }
+      if (attempt < 3) {
+        setDataError(`Mencoba ulang memuat data (${attempt}/3)…`);
+        await new Promise(resolve => setTimeout(resolve, 1200 * attempt));
+        return loadDashboard(zoomToBuses, attempt + 1);
+      }
+      setDataError("Endpoint /v1/stream/status tidak merespons. Periksa container serving-api (docker compose ps) atau key (401/403).");
+      return;
+    }
+    setDataError(null);
+    state.initialLoad = false;
+
     state.streamStatus = streamResp;
     const fresh = (streamResp && streamResp.freshness) || {};
     const maxDate = fresh.max_service_date || "2026-11-22";
@@ -2545,7 +2746,10 @@
       if (rcResp) state.rootCause = rcResp;
 
       renderActivePage(false);
-      if (!state.opsLogs || (state.logLiveEnabled && !state.logLivePausedByInspect)) {
+      if (state.authRole === "admin") {
+        loadAdminAudit();
+      }
+      if (!state.opsForbidden && (!state.opsLogs || (state.logLiveEnabled && !state.logLivePausedByInspect))) {
         loadOpsLogs(false);
       }
       return;
@@ -2623,7 +2827,10 @@
       return;
     }
 
-    state.sseSource = new EventSource("/v1/stream/events");
+    const sseUrl = state.apiKey
+      ? `/v1/stream/events?api_key=${encodeURIComponent(state.apiKey)}`
+      : "/v1/stream/events";
+    state.sseSource = new EventSource(sseUrl);
     state.sseSource.addEventListener("connected", ev => {
       try {
         const info = JSON.parse(ev.data || "{}");
@@ -2680,8 +2887,14 @@
     document.getElementById("preset-live7-btn").addEventListener("click", () => {
       state.datePreset = "live7"; updatePresetButtons(); syncDateInputsFromPreset(state.lastMaxServiceDate || "2026-11-22"); loadDashboard(false);
     });
-    document.getElementById("preset-archive-btn").addEventListener("click", () => {
-      state.datePreset = "archive"; updatePresetButtons(); syncDateInputsFromPreset("2020-02-29"); loadDashboard(false);
+    document.getElementById("preset-archive-btn").addEventListener("click", async () => {
+      state.datePreset = "archive";
+      updatePresetButtons();
+      if (!state.coverage) {
+        state.coverage = await fetchJsonOrNull("/v1/coverage");
+      }
+      syncDateInputsFromPreset(state.lastMaxServiceDate || "2026-11-22");
+      loadDashboard(false);
     });
     document.getElementById("apply-date-btn").addEventListener("click", () => {
       state.datePreset = "custom"; updatePresetButtons(); loadDashboard(false);
@@ -2843,14 +3056,98 @@
         loadDashboard(false);
       }
     });
+
+    document.getElementById("auth-status-btn")?.addEventListener("click", () => openAuthModal(""));
+    document.getElementById("ops-rbac-switch-btn")?.addEventListener("click", () => openAuthModal(""));
+    document.getElementById("auth-modal-close")?.addEventListener("click", closeAuthModal);
+    document.getElementById("auth-clear-btn")?.addEventListener("click", () => {
+      state.apiKey = "";
+      state.authRole = null;
+      state.opsForbidden = false;
+      state.auditEvents = [];
+      state.opsLogs = null;
+      localStorage.removeItem("metropulse_api_key");
+      updateAuthBadge();
+      setDataError("");
+      if (state.sseSource) {
+        state.sseSource.close();
+        state.sseSource = null;
+      }
+      openAuthModal("Key dihapus. Masukkan API key untuk melanjutkan.");
+    });
+    document.getElementById("auth-save-btn")?.addEventListener("click", async () => {
+      const inp = document.getElementById("auth-key-input");
+      const errEl = document.getElementById("auth-modal-error");
+      const candidate = (inp?.value || "").trim();
+      if (!candidate) {
+        if (errEl) { errEl.textContent = "API key tidak boleh kosong."; errEl.style.display = "block"; }
+        return;
+      }
+      state.apiKey = candidate;
+      const ok = await refreshAuthState();
+      if (!ok) {
+        state.apiKey = "";
+        localStorage.removeItem("metropulse_api_key");
+        if (errEl) { errEl.textContent = "API key tidak valid (401)."; errEl.style.display = "block"; }
+        return;
+      }
+      localStorage.setItem("metropulse_api_key", candidate);
+      state.authModalAutoOpened = false;
+      state.opsForbidden = false;
+      state.opsLogs = null;
+      state.initialLoad = true;
+      state.coverage = await fetchJsonOrNull("/v1/coverage");
+      closeAuthModal();
+      connectSSE();
+      await populateRoutesDropdown();
+      await loadDashboard(false);
+      if (state.page === "pipeline") {
+        await loadOpsLogs(false);
+        await loadAdminAudit();
+      }
+    });
+    document.getElementById("auth-key-input")?.addEventListener("keydown", e => {
+      if (e.key === "Enter") document.getElementById("auth-save-btn")?.click();
+    });
+    document.getElementById("ops-audit-refresh-btn")?.addEventListener("click", loadAdminAudit);
+    document.getElementById("ops-admin-test-alert-btn")?.addEventListener("click", async () => {
+      const btn = document.getElementById("ops-admin-test-alert-btn");
+      if (btn) btn.disabled = true;
+      const res = await fetchJsonOrNull("/v1/admin/test-alert", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "FIRING", level: "INFO", message: "Admin audit test alert from MetroPulse DC" }),
+      });
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = res && res.sent ? "Alert Sent!" : "Relay Checked";
+        setTimeout(() => { btn.textContent = "Send Test Alert"; }, 1800);
+      }
+      await loadAdminAudit();
+    });
   }
 
   document.addEventListener("DOMContentLoaded", async () => {
+    // Allow a one-off bootstrap via ?api_key=... (handy for demos), then keep it
+    // in localStorage and strip it from the address bar.
+    const urlKey = new URLSearchParams(window.location.search).get("api_key");
+    if (urlKey && urlKey.trim()) {
+      state.apiKey = urlKey.trim();
+      localStorage.setItem("metropulse_api_key", state.apiKey);
+      window.history.replaceState({}, "", window.location.pathname);
+    }
     applyTheme(state.theme, false);
     bindEvents();
+    await refreshAuthState();
     navigateTo(pageFromPath(window.location.pathname), { pushState: false });
-    await populateRoutesDropdown();
-    await loadDashboard(false);
-    connectSSE();
+    if (state.authRole) {
+      state.coverage = await fetchJsonOrNull("/v1/coverage");
+      await populateRoutesDropdown();
+      await loadDashboard(false);
+      connectSSE();
+    } else {
+      updateAuthBadge();
+      openAuthModal("Masukkan API key untuk mengakses MetroPulse DC.");
+    }
   });
 })();
