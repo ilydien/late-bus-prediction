@@ -7,144 +7,543 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
-    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+    href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
     rel="stylesheet"
   />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=8" />
+  <link rel="stylesheet" href="/static/styles.css?v=15" />
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 </head>
-<body>
-  <div class="app-shell">
-    <!-- =====================================================================
-         PERSISTENT SIDEBAR NAVIGATION (Clean 1-Line Items)
-         ===================================================================== -->
-    <aside class="sidebar" id="sidebar">
-      <div class="sidebar-brand">
-        <div class="logo-wrap">
-          <img class="logo-img" src="/bus-logo.jpg?v=3" alt="MetroPulse DC Logo" />
-        </div>
-        <div>
-          <div class="brand-name">MetroPulse <span class="dc-pill">DC</span></div>
-          <div class="brand-tagline">WMATA &middot; TomTom</div>
-        </div>
+<body data-auth="checking">
+  <!-- =======================================================================
+       INITIAL SESSION CHECK SPLASH (Prevents flash of protected UI)
+       ======================================================================= -->
+  <div class="auth-splash" id="auth-splash" role="status" aria-live="polite">
+    <div class="auth-splash-card">
+      <div class="logo-wrap lg">
+        <img class="logo-img" src="/bus-logo.jpg?v=3" alt="MetroPulse DC Logo" />
       </div>
+      <div class="auth-splash-title">MetroPulse <span class="dc-pill">DC</span></div>
+      <div class="auth-splash-sub">Verifying session&hellip;</div>
+    </div>
+  </div>
 
-      <div class="nav-group-label">Monitor</div>
-      <nav class="sidebar-nav" aria-label="Primary navigation">
-        <button class="nav-item active" data-page="overview" type="button">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <rect x="3" y="3" width="7" height="9" rx="1.5" />
-            <rect x="14" y="3" width="7" height="5" rx="1.5" />
-            <rect x="14" y="12" width="7" height="9" rx="1.5" />
-            <rect x="3" y="16" width="7" height="5" rx="1.5" />
-          </svg>
-          <span class="nav-label">Executive Pulse</span>
-        </button>
+  <!-- =======================================================================
+       SKY-BLUE ORIGAMI AUTHENTICATION PORTAL (/login or Unauthenticated)
+       ======================================================================= -->
+  <div class="auth-gate" id="auth-gate" aria-label="Sign in to MetroPulse DC">
+    <!-- Left Sky-Blue Origami Washington D.C. Showcase Panel -->
+    <aside class="auth-showcase" aria-hidden="false">
+      <!-- White Faceted Origami Clouds, Washington Monument, Capitol & Paper Route Loop -->
+      <svg class="auth-origami-art" viewBox="0 0 720 820" preserveAspectRatio="xMidYMax slice" fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="origamiFacetLight" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#ffffff" stop-opacity="0.98" />
+            <stop offset="100%" stop-color="#dbeafe" stop-opacity="0.9" />
+          </linearGradient>
+          <linearGradient id="origamiFacetMid" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#e0f2fe" stop-opacity="0.92" />
+            <stop offset="100%" stop-color="#bfdbfe" stop-opacity="0.72" />
+          </linearGradient>
+          <linearGradient id="origamiFacetShade" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#93c5fd" stop-opacity="0.55" />
+            <stop offset="100%" stop-color="#60a5fa" stop-opacity="0.32" />
+          </linearGradient>
+        </defs>
+        <!-- Soft cloud glow -->
+        <ellipse cx="140" cy="650" rx="220" ry="95" fill="#ffffff" fill-opacity="0.22" />
+        <ellipse cx="520" cy="620" rx="250" ry="110" fill="#ffffff" fill-opacity="0.26" />
+        <!-- Dashed transit loop + origami paper arrow -->
+        <path d="M120 420 C 175 330, 310 315, 295 385 C 280 445, 215 395, 265 325 C 320 245, 455 215, 535 170" stroke="#ffffff" stroke-opacity="0.72" stroke-width="2" stroke-dasharray="6 6" stroke-linecap="round" />
+        <g transform="translate(495 104) rotate(-14)">
+          <polygon points="0,34 118,0 44,54" fill="#ffffff" />
+          <polygon points="44,54 118,0 60,72" fill="#dbeafe" />
+          <polygon points="44,54 60,72 48,46" fill="#93c5fd" />
+        </g>
+        <!-- Faceted Origami Washington Monument -->
+        <polygon points="435,540 446,515 457,540" fill="#ffffff" />
+        <polygon points="435,540 446,540 442,670 432,670" fill="#ffffff" />
+        <polygon points="446,540 457,540 460,670 442,670" fill="#dbeafe" />
+        <!-- Faceted Origami U.S. Capitol Dome -->
+        <polygon points="555,540 562,555 548,555" fill="#ffffff" />
+        <polygon points="532,585 555,552 578,585" fill="url(#origamiFacetLight)" />
+        <polygon points="555,552 578,585 568,585" fill="url(#origamiFacetShade)" />
+        <rect x="524" y="585" width="62" height="22" fill="#ffffff" />
+        <rect x="506" y="607" width="98" height="63" fill="url(#origamiFacetMid)" />
+        <!-- Faceted Origami Paper Mountains Horizon -->
+        <polygon points="-40,820 110,635 235,820" fill="url(#origamiFacetLight)" />
+        <polygon points="110,635 235,820 170,820" fill="url(#origamiFacetShade)" />
+        <polygon points="150,820 315,595 470,820" fill="url(#origamiFacetLight)" />
+        <polygon points="315,595 470,820 380,820" fill="url(#origamiFacetMid)" />
+        <polygon points="390,820 560,615 760,820" fill="url(#origamiFacetLight)" />
+        <polygon points="560,615 760,820 615,820" fill="url(#origamiFacetShade)" />
+      </svg>
 
-        <button class="nav-item" data-page="live-map" type="button">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21" />
-            <line x1="9" y1="3" x2="9" y2="18" />
-            <line x1="15" y1="6" x2="15" y2="21" />
-          </svg>
-          <span class="nav-label">Live Fleet Map</span>
-          <span class="nav-badge" id="nav-badge-buses">0</span>
-        </button>
-
-        <button class="nav-item" data-page="root-cause" type="button">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <circle cx="11" cy="11" r="8" />
-            <line x1="21" y1="21" x2="16.65" y2="16.65" />
-            <line x1="11" y1="8" x2="11" y2="12" />
-            <line x1="11" y1="15" x2="11.01" y2="15" />
-          </svg>
-          <span class="nav-label">Root Cause</span>
-          <span class="nav-badge alert" id="nav-badge-late">0</span>
-        </button>
-
-        <div class="nav-group-label" style="padding:12px 6px 4px">Systems</div>
-
-        <button class="nav-item" data-page="ml-forecast" type="button">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M12 2L2 7l10 5 10-5-10-5z" />
-            <path d="M2 17l10 5 10-5" />
-            <path d="M2 12l10 5 10-5" />
-          </svg>
-          <span class="nav-label">ML Forecast</span>
-        </button>
-
-        <button class="nav-item" data-page="pipeline" type="button">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
-          </svg>
-          <span class="nav-label">Pipeline Health</span>
-        </button>
-      </nav>
-
-      <div class="sidebar-footer">
-        <div class="stream-status-box">
-          <div class="stream-row">
-            <span class="pulse-dot" id="sse-dot"></span>
-            <span id="sse-status-label">Connecting...</span>
+      <div class="auth-showcase-inner">
+        <div class="auth-brand-lockup">
+          <div class="logo-wrap lg">
+            <img class="logo-img" src="/bus-logo.jpg?v=3" alt="MetroPulse DC Logo" />
           </div>
-          <div class="stream-meta mono">
-            <span id="sidebar-snap-age">—</span>
-            <span id="sidebar-model-ver">lgbm v1</span>
+          <div>
+            <div class="brand-name auth-brand-name">METROPULSE <span class="dc-pill">DC</span></div>
+            <div class="auth-brand-sub">WMATA Metrobus &middot; TomTom Traffic Intelligence</div>
           </div>
         </div>
 
-        <div class="theme-switch" role="group" aria-label="Theme">
-          <button class="theme-btn active" id="theme-light-btn" type="button">&#9728; Daylight</button>
-          <button class="theme-btn" id="theme-dark-btn" type="button">&#9790; Night</button>
+        <div class="auth-hero-copy">
+          <div class="auth-live-tag">
+            <span class="pulse-dot"></span>
+            <span>Live Washington D.C. Telemetry</span>
+          </div>
+          <h1 class="auth-headline">REAL-TIME TRANSIT<br />ACROSS THE CAPITAL</h1>
+          <p class="auth-lead">
+            Predict bus delays +15 minutes ahead, trace live roadway bottlenecks, and inspect full NATS + Spark streaming operations in one unified workspace.
+          </p>
+
+          <div class="auth-feature-list">
+            <div class="auth-feature-item">
+              <div class="auth-feat-icon">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+                  <polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21" />
+                  <line x1="9" y1="3" x2="9" y2="18" />
+                  <line x1="15" y1="6" x2="15" y2="21" />
+                </svg>
+              </div>
+              <div>
+                <div class="auth-feat-title">WMATA GPS &amp; TomTom Spatial Fusion</div>
+                <div class="auth-feat-desc">Live fleet tracking layered over 16 DC corridors and active traffic incidents.</div>
+              </div>
+            </div>
+
+            <div class="auth-feature-item">
+              <div class="auth-feat-icon">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+                  <path d="M12 2L2 7l10 5 10-5-10-5z" />
+                  <path d="M2 17l10 5 10-5" />
+                  <path d="M2 12l10 5 10-5" />
+                </svg>
+              </div>
+              <div>
+                <div class="auth-feat-title">LightGBM +15m Live Ground-Truth ML</div>
+                <div class="auth-feat-desc">Forecasts continuously reconciled against real observed arrivals in Gold.</div>
+              </div>
+            </div>
+
+            <div class="auth-feature-item">
+              <div class="auth-feat-icon">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                  <path d="M9 12l2 2 4-4" />
+                </svg>
+              </div>
+              <div>
+                <div class="auth-feat-title">Role-Based Ops &amp; Audit Governance</div>
+                <div class="auth-feat-desc">Analysts view transit intelligence; Admins unlock Pipeline Ops, Logs, DLQ &amp; CSV Export.</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="auth-metrics-strip mono">
+          <div><strong>16</strong><span>DC Corridors</span></div>
+          <div><strong>~1.0s</strong><span>Spark Stream</span></div>
+          <div><strong>5</strong><span>Live Views</span></div>
+          <div><strong>RBAC</strong><span>HttpOnly Auth</span></div>
         </div>
       </div>
     </aside>
+
+    <!-- Right Sign-In Form Workspace -->
+    <main class="auth-workspace">
+      <div class="auth-workspace-top">
+        <div class="auth-mobile-brand">
+          <div class="logo-wrap">
+            <img class="logo-img" src="/bus-logo.jpg?v=3" alt="MetroPulse DC Logo" />
+          </div>
+          <span class="brand-name">MetroPulse <span class="dc-pill">DC</span></span>
+        </div>
+        <div class="theme-switch compact" role="group" aria-label="Theme">
+          <button class="theme-btn active" id="auth-theme-light-btn" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+            <span>Daylight</span>
+          </button>
+          <button class="theme-btn" id="auth-theme-dark-btn" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+            <span>Night</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="auth-card-wrap">
+        <div class="auth-card paper-fold">
+          <div class="auth-card-head">
+            <h2>Sign in to MetroPulse DC</h2>
+            <p>Choose an <strong>Admin</strong> or <strong>Transit Analyst</strong> account to open the live console.</p>
+          </div>
+
+          <div class="auth-alert" id="login-error" role="alert" style="display:none"></div>
+
+          <form id="login-form" class="auth-form" novalidate>
+            <div class="form-field">
+              <label for="login-identifier">Email or Username</label>
+              <input
+                id="login-identifier"
+                name="identifier"
+                type="text"
+                autocomplete="username"
+                placeholder="admin@metropulse.dc"
+                required
+              />
+            </div>
+
+            <div class="form-field">
+              <label for="login-password">Password</label>
+              <div class="password-input-wrap">
+                <input
+                  id="login-password"
+                  name="password"
+                  type="password"
+                  autocomplete="current-password"
+                  placeholder="Enter your password"
+                  required
+                />
+                <button
+                  type="button"
+                  class="password-toggle-btn"
+                  id="toggle-password-btn"
+                  aria-label="Show password"
+                  aria-pressed="false"
+                >
+                  <svg id="eye-icon-show" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                    <circle cx="12" cy="12" r="3" />
+                  </svg>
+                  <svg id="eye-icon-hide" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" style="display:none">
+                    <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24" />
+                    <line x1="1" y1="1" x2="23" y2="23" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <label class="auth-checkbox">
+              <input type="checkbox" id="login-remember" checked />
+              <span>Keep session active for 12 hours</span>
+            </label>
+
+            <button class="btn btn-primary auth-submit-btn" id="login-submit-btn" type="submit">
+              <span class="btn-spinner" id="login-spinner" aria-hidden="true" style="display:none"></span>
+              <span id="login-submit-label">Sign In</span>
+            </button>
+          </form>
+
+          <div class="auth-divider"><span>Demo Credentials</span></div>
+
+          <div class="demo-role-grid">
+            <button
+              type="button"
+              class="demo-role-card"
+              id="demo-fill-admin"
+              data-demo-role="admin"
+              aria-label="Fill Admin demo credentials"
+            >
+              <div class="demo-role-top">
+                <span class="demo-role-name">Platform Admin</span>
+                <span class="badge indigo">ADMIN</span>
+              </div>
+              <div class="demo-role-creds mono">admin@metropulse.dc</div>
+              <div class="demo-role-pass mono">Admin@Metro2026!</div>
+              <div class="demo-role-scope">All 5 pages &middot; Pipeline Ops, Logs, DLQ &amp; CSV Export</div>
+            </button>
+
+            <button
+              type="button"
+              class="demo-role-card"
+              id="demo-fill-analyst"
+              data-demo-role="user"
+              aria-label="Fill Transit Analyst demo credentials"
+            >
+              <div class="demo-role-top">
+                <span class="demo-role-name">Transit Analyst</span>
+                <span class="badge emerald">NON-ADMIN</span>
+              </div>
+              <div class="demo-role-creds mono">analyst@metropulse.dc</div>
+              <div class="demo-role-pass mono">Analyst@Metro2026!</div>
+              <div class="demo-role-scope">Pulse, Live Map, Root Cause &amp; ML Forecast (Ops locked)</div>
+            </button>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- Mobile Nav Backdrop -->
+  <div class="sidebar-backdrop" id="sidebar-backdrop" aria-hidden="true"></div>
+
+  <!-- =======================================================================
+       AUTHENTICATED DASHBOARD SHELL (Sky-Blue Origami Top-Nav + Floating Dock)
+       ======================================================================= -->
+  <div class="app-shell" id="app-shell">
+    <!-- Radiant Sky-Blue Hero & Top Navbar -->
+    <header class="sky-hero-shell">
+      <!-- White Faceted Origami Washington D.C. Horizon Artwork -->
+      <svg class="hero-origami-bg" viewBox="0 0 1440 280" preserveAspectRatio="xMidYMax slice" fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="heroPaperA" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#ffffff" stop-opacity="0.98" />
+            <stop offset="100%" stop-color="#dbeafe" stop-opacity="0.88" />
+          </linearGradient>
+          <linearGradient id="heroPaperB" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#eff6ff" stop-opacity="0.92" />
+            <stop offset="100%" stop-color="#93c5fd" stop-opacity="0.52" />
+          </linearGradient>
+          <linearGradient id="heroPaperShade" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#93c5fd" stop-opacity="0.46" />
+            <stop offset="100%" stop-color="#60a5fa" stop-opacity="0.22" />
+          </linearGradient>
+        </defs>
+        <!-- Soft luminous paper cloud mists -->
+        <ellipse cx="320" cy="245" rx="340" ry="70" fill="#ffffff" fill-opacity="0.26" />
+        <ellipse cx="960" cy="230" rx="380" ry="84" fill="#ffffff" fill-opacity="0.34" />
+        <ellipse cx="1320" cy="245" rx="260" ry="70" fill="#ffffff" fill-opacity="0.3" />
+
+        <!-- Dashed route arc + white origami paper arrow -->
+        <path d="M580 205 C 655 148, 755 146, 745 184 C 735 218, 690 192, 732 150 C 778 106, 845 102, 912 96" stroke="#ffffff" stroke-opacity="0.78" stroke-width="2" stroke-dasharray="5 5" stroke-linecap="round" />
+        <g transform="translate(898 64) rotate(-12)">
+          <polygon points="0,24 92,0 34,38" fill="#ffffff" />
+          <polygon points="34,38 92,0 46,52" fill="#dbeafe" />
+          <polygon points="34,38 46,52 38,32" fill="#93c5fd" />
+        </g>
+
+        <!-- Faceted Origami Washington Monument -->
+        <polygon points="1032,126 1040,104 1048,126" fill="#ffffff" />
+        <polygon points="1032,126 1040,126 1037,248 1029,248" fill="#ffffff" />
+        <polygon points="1040,126 1048,126 1051,248 1037,248" fill="#dbeafe" />
+
+        <!-- Faceted Origami U.S. Capitol Dome -->
+        <polygon points="1165,112 1170,126 1160,126" fill="#ffffff" />
+        <polygon points="1142,156 1165,123 1188,156" fill="url(#heroPaperA)" />
+        <polygon points="1165,123 1188,156 1178,156" fill="url(#heroPaperShade)" />
+        <rect x="1136" y="156" width="58" height="20" fill="#ffffff" />
+        <rect x="1116" y="176" width="98" height="68" fill="url(#heroPaperB)" />
+
+        <!-- Faceted Origami Transit Bridge / Civic Peaks along right horizon -->
+        <polygon points="720,280 865,186 995,280" fill="url(#heroPaperA)" />
+        <polygon points="865,186 995,280 925,280" fill="url(#heroPaperShade)" />
+        <polygon points="905,280 1075,168 1245,280" fill="url(#heroPaperA)" />
+        <polygon points="1075,168 1245,280 1152,280" fill="url(#heroPaperB)" />
+        <polygon points="1165,280 1320,174 1480,280" fill="url(#heroPaperA)" />
+        <polygon points="1320,174 1480,280 1378,280" fill="url(#heroPaperShade)" />
+      </svg>
+
+      <!-- Top Navigation Bar (Matches Reference Header: Brand | Links | Sign-Out Pill) -->
+      <div class="sky-navbar-wrap">
+        <div class="sky-navbar">
+          <div class="sky-brand">
+            <button class="mobile-menu-btn" id="mobile-menu-btn" aria-label="Toggle navigation menu" type="button">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true">
+                <line x1="3" y1="6" x2="21" y2="6" /><line x1="3" y1="12" x2="21" y2="12" /><line x1="3" y1="18" x2="21" y2="18" />
+              </svg>
+            </button>
+            <div class="logo-wrap sky-logo">
+              <img class="logo-img" src="/bus-logo.jpg?v=3" alt="MetroPulse DC Logo" />
+            </div>
+            <div class="sky-brand-text">
+              <div class="brand-name sky-brand-name">METROPULSE <span class="dc-pill">DC</span></div>
+              <div class="sky-brand-sub">WMATA &middot; TOMTOM TELEMETRY</div>
+            </div>
+          </div>
+
+          <nav class="sky-nav" id="sidebar" aria-label="Primary navigation">
+            <button class="nav-item active" data-page="overview" type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+                <rect x="3" y="3" width="7" height="9" rx="1.5" />
+                <rect x="14" y="3" width="7" height="5" rx="1.5" />
+                <rect x="14" y="12" width="7" height="9" rx="1.5" />
+                <rect x="3" y="16" width="7" height="5" rx="1.5" />
+              </svg>
+              <span class="nav-label">Executive Pulse</span>
+            </button>
+
+            <button class="nav-item" data-page="live-map" type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+                <polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21" />
+                <line x1="9" y1="3" x2="9" y2="18" />
+                <line x1="15" y1="6" x2="15" y2="21" />
+              </svg>
+              <span class="nav-label">Live Fleet Map</span>
+              <span class="nav-badge" id="nav-badge-buses">0</span>
+            </button>
+
+            <button class="nav-item" data-page="root-cause" type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                <line x1="11" y1="8" x2="11" y2="12" />
+                <line x1="11" y1="15" x2="11.01" y2="15" />
+              </svg>
+              <span class="nav-label">Root Cause</span>
+              <span class="nav-badge alert" id="nav-badge-late">0</span>
+            </button>
+
+            <button class="nav-item" data-page="ml-forecast" type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+                <path d="M12 2L2 7l10 5 10-5-10-5z" />
+                <path d="M2 17l10 5 10-5" />
+                <path d="M2 12l10 5 10-5" />
+              </svg>
+              <span class="nav-label">ML Forecast</span>
+            </button>
+
+            <button class="nav-item" data-page="pipeline" id="nav-item-pipeline" type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+                <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+              </svg>
+              <span class="nav-label">Pipeline Health</span>
+              <span class="nav-lock-pill" id="nav-pipeline-lock" style="display:none" title="Admin privileges required">
+                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
+                  <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                  <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                </svg>
+                <span>Admin</span>
+              </span>
+            </button>
+          </nav>
+
+          <div class="sky-nav-actions">
+            <div class="theme-switch sky-theme-switch" role="group" aria-label="Theme">
+              <button class="theme-btn active" id="theme-light-btn" type="button" title="Daylight Sky theme">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+                <span>Day</span>
+              </button>
+              <button class="theme-btn" id="theme-dark-btn" type="button" title="Night Sky theme">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+                <span>Night</span>
+              </button>
+            </div>
+
+            <div class="sky-user-pill" id="sidebar-user-card">
+              <div class="user-avatar" id="user-avatar">MP</div>
+              <div class="sky-user-meta">
+                <span class="user-name" id="user-display-name">—</span>
+                <span class="role-pill" id="user-role-pill">USER</span>
+              </div>
+              <button
+                class="user-logout-btn"
+                id="logout-btn"
+                type="button"
+                title="Sign out"
+                aria-label="Sign out"
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true">
+                  <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+                  <polyline points="16 17 21 12 16 7" />
+                  <line x1="21" y1="12" x2="9" y2="12" />
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Hero Display Copy + Live Telemetry Ribbon -->
+      <div class="sky-hero-inner">
+        <div class="sky-hero-left">
+          <div class="sky-hero-eyebrow">
+            <span class="sky-live-chip">
+              <span class="pulse-dot" id="sse-dot"></span>
+              <span id="sse-status-label">Connecting...</span>
+            </span>
+            <span class="sky-meta-pill mono" id="sidebar-snap-age">—</span>
+            <span class="sky-meta-pill mono" id="sidebar-model-ver">lgbm v1</span>
+          </div>
+          <div class="sky-hero-title-row">
+            <h1 class="sky-hero-title" id="current-page-title">Executive Pulse</h1>
+            <span class="badge sky-hero-badge" id="active-route-badge" style="display:none"></span>
+            <span class="badge sky-hero-role" id="topbar-role-badge">Analyst View</span>
+          </div>
+          <p class="sky-hero-subtitle" id="sky-hero-subtitle">Real-time Washington D.C. bus reliability, traffic bottlenecks &amp; +15m delay predictions.</p>
+        </div>
+      </div>
+    </header>
+
+    <!-- =====================================================================
+         FLOATING OVERLAPPING WHITE CONTROL DOCK (Echoes Reference Search Dock)
+         ===================================================================== -->
+    <div class="floating-dock-shell">
+      <div class="floating-dock-inner">
+        <!-- Attached Rounded Paper Tabs (Today | 7 Days | 2020 Archive) -->
+        <div class="dock-tabs" role="group" aria-label="Time Window Preset">
+          <button class="dock-tab" id="preset-today-btn" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
+            <span>Today Live</span>
+          </button>
+          <button class="dock-tab active" id="preset-live7-btn" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+            <span>7-Day Window</span>
+          </button>
+          <button class="dock-tab" id="preset-archive-btn" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg>
+            <span>2020 Archive</span>
+          </button>
+        </div>
+
+        <!-- Floating White Paper Filter Bar -->
+        <div class="dock-bar paper-fold-sm">
+          <div class="dock-field dock-field-route">
+            <label for="route-filter">WMATA Route</label>
+            <div class="dock-field-row">
+              <select id="route-filter" aria-label="WMATA Route">
+                <option value="">All Routes</option>
+              </select>
+              <button class="btn btn-soft-danger btn-icon" id="clear-route-btn" style="display:none" aria-label="Clear route filter" type="button">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="dock-sep" aria-hidden="true"></div>
+
+          <div class="dock-field">
+            <label for="start-date">From Date</label>
+            <input type="date" id="start-date" aria-label="Start date" />
+          </div>
+
+          <div class="dock-sep" aria-hidden="true"></div>
+
+          <div class="dock-field">
+            <label for="end-date">To Date</label>
+            <input type="date" id="end-date" aria-label="End date" />
+          </div>
+
+          <div class="dock-sep" aria-hidden="true"></div>
+
+          <div class="dock-actions">
+            <button class="ticker-pill mono" id="sse-toggle-btn" title="Toggle NATS SSE Push" type="button">
+              <span class="dot-sm" id="ticker-dot" style="background:var(--emerald)"></span>
+              <span id="live-ticker-text">Push: ON</span>
+            </button>
+
+            <button class="btn btn-icon" id="refresh-now-btn" title="Refresh data" aria-label="Refresh data" type="button">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <polyline points="23 4 23 10 17 10" />
+                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+              </svg>
+            </button>
+
+            <button class="btn btn-primary dock-apply-btn" id="apply-date-btn" type="button">
+              <span>Apply Filter</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
 
     <!-- =====================================================================
          MAIN WORKSPACE
          ===================================================================== -->
     <div class="main-area">
-      <header class="topbar">
-        <div class="topbar-left">
-          <button class="mobile-menu-btn" id="mobile-menu-btn" aria-label="Menu" type="button">&#9776;</button>
-          <div class="page-title">
-            <span id="current-page-title">Executive Pulse</span>
-            <span class="badge brand" id="active-route-badge" style="display:none"></span>
-          </div>
-        </div>
-
-        <div class="topbar-controls">
-          <div class="ctrl-group">
-            <select id="route-filter" aria-label="WMATA Route">
-              <option value="">All Routes</option>
-            </select>
-            <button class="btn btn-soft-danger" id="clear-route-btn" style="display:none" type="button">&times;</button>
-          </div>
-
-          <div class="segmented" role="group" aria-label="Window">
-            <button class="seg-btn" id="preset-today-btn" type="button">Today</button>
-            <button class="seg-btn active" id="preset-live7-btn" type="button">7d</button>
-            <button class="seg-btn" id="preset-archive-btn" type="button">2020</button>
-          </div>
-
-          <div class="ctrl-group">
-            <input type="date" id="start-date" aria-label="Start date" />
-            <span style="color:var(--text-muted)">&rarr;</span>
-            <input type="date" id="end-date" aria-label="End date" />
-            <button class="btn btn-primary" id="apply-date-btn" type="button">Apply</button>
-          </div>
-
-          <button class="ticker-pill mono" id="sse-toggle-btn" title="Toggle NATS SSE Push" type="button">
-            <span class="dot-sm" id="ticker-dot" style="background:var(--emerald)"></span>
-            <span id="live-ticker-text">Push: ON</span>
-          </button>
-
-          <button class="btn" id="refresh-now-btn" title="Refresh" type="button">&#x21bb;</button>
-        </div>
-      </header>
-
       <main class="content-wrap">
         <!-- =================================================================
              PAGE 1: EXECUTIVE PULSE (/)
@@ -262,7 +661,7 @@
                 <span id="ov-flow-bar" style="width:0%;background:var(--emerald)"></span>
               </div>
               <div class="kpi-foot">
-                <span>TomTom 16 Corridors</span>
+                <span id="ov-flow-source">TomTom 16 Corridors</span>
                 <span class="mono" id="ov-flow-delay">+0s</span>
               </div>
             </article>
@@ -372,7 +771,10 @@
                     <button class="seg-btn" data-bus-filter="moderate" type="button">2–5m</button>
                     <button class="seg-btn" data-bus-filter="ontime" type="button">On-Time</button>
                   </div>
-                  <button class="btn" id="reset-map-btn" type="button">&#x2316; Reset</button>
+                  <button class="btn" id="reset-map-btn" type="button">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/></svg>
+                    <span>Reset</span>
+                  </button>
                 </div>
               </div>
 
@@ -432,6 +834,7 @@
                       <th>Corridor</th>
                       <th>Speed</th>
                       <th>Flow</th>
+                      <th>vs MOVE</th>
                       <th>Delay</th>
                     </tr>
                   </thead>
@@ -666,6 +1069,10 @@
                 </div>
                 <input type="text" id="ml-pred-search" placeholder="Route / trip..." style="width:155px" />
                 <span class="badge indigo mono" id="ml-pred-count">0</span>
+                <button class="btn" id="ml-export-csv-btn" type="button" style="display:none" title="Download latest predictions CSV (Admin only)">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                  <span>Export CSV</span>
+                </button>
               </div>
             </div>
             <div class="table-scroll">
@@ -690,9 +1097,34 @@
         </section>
 
         <!-- =================================================================
-             PAGE 5: PIPELINE HEALTH (/pipeline)
+             PAGE 5: PIPELINE HEALTH & ADMIN OPS (/pipeline)
              ================================================================= -->
         <section class="page-view" id="page-pipeline">
+          <!-- Access Gate for Non-Admin Users -->
+          <div class="access-gate-card" id="pipeline-locked-view" style="display:none">
+            <div class="access-gate-icon">
+              <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+                <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+              </svg>
+            </div>
+            <h3>Admin Privileges Required</h3>
+            <p class="access-gate-desc">
+              Your current session (<strong id="locked-user-label">Transit Analyst</strong>) has read access to Executive Pulse, Live Fleet Map, Root Cause Analysis, and ML Forecast. Infrastructure diagnostics, VictoriaLogs, DLQ inspection, and RBAC governance are restricted to <strong>Platform Admins</strong>.
+            </p>
+            <div class="access-gate-pills">
+              <span class="badge neutral">Tier 1/2/3 Service Probes</span>
+              <span class="badge neutral">Spock Failover &amp; HAProxy</span>
+              <span class="badge neutral">VictoriaLogs Explorer</span>
+              <span class="badge neutral">JetStream DLQ &amp; Audit Log</span>
+            </div>
+            <div class="access-gate-actions">
+              <button class="btn" id="locked-go-overview-btn" type="button">Back to Executive Pulse</button>
+              <button class="btn btn-primary" id="locked-switch-admin-btn" type="button">Switch to Admin Account</button>
+            </div>
+          </div>
+
+          <div class="pipeline-admin-content" id="pipeline-admin-content">
           <!-- Ops Signal Strip (Tier 1, Tier 2, Alerts, Spock, Host GB/cores, Telegram) -->
           <div class="signal-strip" id="ops-signal-strip">
             <div class="signal-items">
@@ -1007,11 +1439,67 @@
               <pre class="ops-json-pre" id="ops-log-json-pre"></pre>
             </div>
           </div>
+
+          <!-- Admin Governance: RBAC Directory, JetStream DLQ & Security Audit Log -->
+          <div class="grid-2" id="admin-governance-panel">
+            <div class="card">
+              <div class="card-head">
+                <div class="card-title">Access Control &amp; Operations (<span class="mono">Admin Only</span>)</div>
+                <div class="ops-chip-wrap">
+                  <button class="btn" id="admin-export-csv-btn" type="button">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                    <span>Export Predictions CSV</span>
+                  </button>
+                  <button class="btn" id="admin-refresh-gov-btn" type="button">Refresh</button>
+                </div>
+              </div>
+
+              <div class="ops-sub-label">JetStream Dead Letter Queue &amp; Event Bus</div>
+              <div class="ops-chip-wrap" id="admin-dlq-chips">
+                <span class="badge neutral mono">Loading DLQ telemetry…</span>
+              </div>
+
+              <div class="ops-sub-label">Registered Accounts &amp; RBAC Scopes</div>
+              <div class="table-scroll table-compact" style="max-height:220px">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Account</th>
+                      <th>Role</th>
+                      <th>Permissions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="admin-users-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div class="card-title">Security &amp; Auth Audit Log</div>
+                <span class="badge indigo mono" id="admin-audit-count">0 events</span>
+              </div>
+              <div class="table-scroll table-compact" style="max-height:290px">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>UTC</th>
+                      <th>Event</th>
+                      <th>Actor</th>
+                      <th>Detail</th>
+                    </tr>
+                  </thead>
+                  <tbody id="admin-audit-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+          </div><!-- /pipeline-admin-content -->
         </section>
       </main>
     </div>
   </div>
 
-  <script src="/static/app.js?v=11"></script>
+  <script src="/static/app.js?v=15"></script>
 </body>
 </html>

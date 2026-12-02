@@ -821,6 +821,7 @@ services:
       TRAFFIC_KEY_ID: ${TRAFFIC_KEY_ID:-traffic-key-id}
       TRAFFIC_SECRET_KEY: ${TRAFFIC_SECRET_KEY:-traffic-secret-key}
       TOMTOM_API_KEY: ${TOMTOM_API_KEY:-}
+      TOMTOM_MOVE_API_KEY: ${TOMTOM_MOVE_API_KEY:-}
       TOMTOM_API_MODE: ${TOMTOM_API_MODE:-auto}
       TOMTOM_MOVE_AUTO_SUBMIT: ${TOMTOM_MOVE_AUTO_SUBMIT:-false}
       TOMTOM_MOVE_EMIT_BASELINE: ${TOMTOM_MOVE_EMIT_BASELINE:-true}
@@ -1401,6 +1402,11 @@ services:
       VM_URL: http://victoriametrics:8428
       VL_URL: http://victorialogs:9428
       VMALERT_URL: http://vmalert:8880
+      AUTH_SECRET_KEY: ${AUTH_SECRET_KEY:-metropulse-dev-session-secret-2026}
+      AUTH_ADMIN_EMAIL: ${AUTH_ADMIN_EMAIL:-admin@metropulse.dc}
+      AUTH_ADMIN_PASSWORD: ${AUTH_ADMIN_PASSWORD:-Admin@Metro2026!}
+      AUTH_USER_EMAIL: ${AUTH_USER_EMAIL:-analyst@metropulse.dc}
+      AUTH_USER_PASSWORD: ${AUTH_USER_PASSWORD:-Analyst@Metro2026!}
     volumes:
       - ./serving/api:/app:ro
       - ./shared:/opt/platform/shared:ro

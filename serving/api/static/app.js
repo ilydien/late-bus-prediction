@@ -7,11 +7,31 @@
   "use strict";
 
   const PAGE_META = {
-    overview: { path: "/", title: "Executive Pulse" },
-    "live-map": { path: "/live-map", title: "Live Fleet Map" },
-    "root-cause": { path: "/root-cause", title: "Root Cause Analysis" },
-    "ml-forecast": { path: "/ml-forecast", title: "ML Forecast (+15m)" },
-    pipeline: { path: "/pipeline", title: "Pipeline Health" }
+    overview: {
+      path: "/",
+      title: "Executive Pulse",
+      subtitle: "Real-time Washington D.C. bus reliability, traffic bottlenecks & +15m delay predictions."
+    },
+    "live-map": {
+      path: "/live-map",
+      title: "Live Fleet Map",
+      subtitle: "Live WMATA Metrobus GPS telemetry layered with TomTom corridor speeds and traffic incidents."
+    },
+    "root-cause": {
+      path: "/root-cause",
+      title: "Root Cause Analysis",
+      subtitle: "Diagnostic breakdown of congestion, incident spillovers, trip cascading & schedule lag."
+    },
+    "ml-forecast": {
+      path: "/ml-forecast",
+      title: "ML Forecast (+15m)",
+      subtitle: "LightGBM +15 minute delay predictions reconciled continuously against live observed arrivals."
+    },
+    pipeline: {
+      path: "/pipeline",
+      title: "Pipeline Health",
+      subtitle: "Admin observability for NATS JetStream, persistent Spark streaming, logs, DLQ & RBAC governance."
+    }
   };
 
   const INCIDENT_CATEGORIES = {
@@ -192,7 +212,7 @@
         const meta = chart.getDatasetMeta(0);
         const ds = chart.data.datasets[0];
         if (meta && ds && ds.data) {
-          ctx.font = "700 10px 'JetBrains Mono', monospace";
+          ctx.font = "700 10px 'Google Sans', sans-serif";
           ctx.fillStyle = cssVar("--chart-label");
           ctx.textAlign = "left";
           const placed = [];
@@ -216,7 +236,7 @@
         const meta = chart.getDatasetMeta(dsIndex);
         const ds = chart.data.datasets[dsIndex];
         if (meta && ds) {
-          ctx.font = "700 10.5px 'JetBrains Mono', monospace";
+          ctx.font = "700 10.5px 'Google Sans', sans-serif";
           meta.data.forEach((el, idx) => {
             const val = ds.data[idx];
             if (val === null || val === undefined) return;
@@ -285,6 +305,11 @@
     streamStatus: null,
     opsOverview: null,
     opsLogs: null,
+    user: null,
+    intendedPage: null,
+    adminUsers: null,
+    adminAudit: null,
+    adminDlq: null,
     routeRows: [],
     hourlyRows: [],
     modelRows: [],
@@ -355,9 +380,32 @@
     return null;
   }
 
+  function isAdmin() {
+    return Boolean(state.user && state.user.is_admin);
+  }
+
+  function setAuthView(mode) {
+    document.body.setAttribute("data-auth", mode);
+  }
+
+  function handleSessionExpired() {
+    if (!state.user) return;
+    stopRealtimeConnections();
+    state.user = null;
+    setAuthView("guest");
+    if (window.location.pathname !== "/login") {
+      window.history.replaceState({ page: "login" }, "", "/login");
+    }
+    showLoginError("Your session expired. Please sign in again.");
+  }
+
   async function fetchJsonOrNull(url) {
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { credentials: "same-origin" });
+      if (res.status === 401) {
+        handleSessionExpired();
+        return null;
+      }
       if (!res.ok) return null;
       return await res.json();
     } catch (_e) {
@@ -448,15 +496,195 @@
   }
 
   // --------------------------------------------------------------------------
-  // Theme & Router
+  // Theme, Auth UI & Router
   // --------------------------------------------------------------------------
   function applyTheme(theme, rerender = true) {
     state.theme = theme === "dark" ? "dark" : "light";
     document.documentElement.setAttribute("data-theme", state.theme);
     localStorage.setItem("metropulse_theme", state.theme);
-    document.getElementById("theme-light-btn").classList.toggle("active", state.theme === "light");
-    document.getElementById("theme-dark-btn").classList.toggle("active", state.theme === "dark");
-    if (rerender) renderActivePage();
+    ["theme-light-btn", "auth-theme-light-btn"].forEach(id => {
+      document.getElementById(id)?.classList.toggle("active", state.theme === "light");
+    });
+    ["theme-dark-btn", "auth-theme-dark-btn"].forEach(id => {
+      document.getElementById(id)?.classList.toggle("active", state.theme === "dark");
+    });
+    if (rerender && state.user) renderActivePage();
+  }
+
+  function setMobileSidebarOpen(open) {
+    document.getElementById("sidebar")?.classList.toggle("open", open);
+    document.getElementById("sidebar-backdrop")?.classList.toggle("open", open);
+  }
+
+  function showLoginError(msg) {
+    const el = document.getElementById("login-error");
+    if (!el) return;
+    if (!msg) {
+      el.style.display = "none";
+      el.textContent = "";
+      return;
+    }
+    el.textContent = msg;
+    el.style.display = "block";
+  }
+
+  function userInitials(name) {
+    const parts = String(name || "MP").trim().split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+    return String(name || "MP").slice(0, 2).toUpperCase();
+  }
+
+  function updateRoleUI() {
+    const user = state.user;
+    const admin = isAdmin();
+    const avatarEl = document.getElementById("user-avatar");
+    const nameEl = document.getElementById("user-display-name");
+    const rolePill = document.getElementById("user-role-pill");
+    const topbarRole = document.getElementById("topbar-role-badge");
+    const pipeNav = document.getElementById("nav-item-pipeline");
+    const pipeLock = document.getElementById("nav-pipeline-lock");
+    const lockedView = document.getElementById("pipeline-locked-view");
+    const adminContent = document.getElementById("pipeline-admin-content");
+    const lockedLabel = document.getElementById("locked-user-label");
+    const mlExportBtn = document.getElementById("ml-export-csv-btn");
+
+    if (user) {
+      if (avatarEl) avatarEl.textContent = userInitials(user.full_name || user.username);
+      if (nameEl) {
+        nameEl.textContent = user.full_name || user.username;
+        nameEl.title = `${user.email} · ${user.title || user.role}`;
+      }
+      if (rolePill) {
+        rolePill.textContent = admin ? "ADMIN" : "ANALYST";
+        rolePill.classList.toggle("is-admin", admin);
+      }
+      if (topbarRole) {
+        topbarRole.className = `badge ${admin ? "indigo" : "emerald"}`;
+        topbarRole.textContent = admin ? "Admin Console" : "Analyst View";
+      }
+      if (lockedLabel) {
+        lockedLabel.textContent = `${user.full_name || user.username} (${user.title || "Non-Admin"})`;
+      }
+    }
+
+    if (pipeNav) pipeNav.classList.toggle("is-locked", !admin);
+    if (pipeLock) pipeLock.style.display = admin ? "none" : "inline-flex";
+    if (lockedView) lockedView.style.display = admin ? "none" : "flex";
+    if (adminContent) adminContent.style.display = admin ? "flex" : "none";
+    if (mlExportBtn) mlExportBtn.style.display = admin ? "inline-flex" : "none";
+  }
+
+  function renderAdminGovernance() {
+    if (!isAdmin()) return;
+    const dlqChips = document.getElementById("admin-dlq-chips");
+    if (dlqChips) {
+      const d = state.adminDlq || {};
+      const dlqMsgs = Number(d.dlq_messages || 0);
+      const pending = Number(d.total_pending || 0);
+      const rtEv = Number(d.realtime_events_messages || 0);
+      dlqChips.innerHTML = `
+        <span class="badge ${dlqMsgs > 0 ? "crimson" : "emerald"} mono">wmata-dlq: ${dlqMsgs} msgs</span>
+        <span class="badge ${pending > 0 ? "amber" : "emerald"} mono">Pending Lag: ${pending}</span>
+        <span class="badge sky mono">realtime-events: ${rtEv}</span>
+        <span class="badge neutral mono" title="DLQ Replay Command">CLI: ${escapeHtml(d.replay_cli || "tools/replay_dlq.py --list")}</span>
+      `;
+    }
+
+    const usersTbody = document.getElementById("admin-users-tbody");
+    if (usersTbody) {
+      const users = (state.adminUsers && state.adminUsers.users) || [];
+      usersTbody.innerHTML = "";
+      if (users.length === 0) {
+        usersTbody.innerHTML = `<tr><td colspan="3" class="empty-cell">No accounts loaded</td></tr>`;
+      } else {
+        users.forEach(u => {
+          const isAdm = Boolean(u.is_admin);
+          const isMe = state.user && state.user.email === u.email;
+          const tr = document.createElement("tr");
+          tr.innerHTML = `
+            <td>
+              <strong>${escapeHtml(u.full_name)}</strong>${isMe ? ` <span class="badge brand">You</span>` : ""}
+              <div class="mono" style="font-size:10.5px;color:var(--text-muted)">${escapeHtml(u.email)}</div>
+            </td>
+            <td><span class="badge ${isAdm ? "indigo" : "emerald"}">${isAdm ? "ADMIN" : "NON-ADMIN"}</span></td>
+            <td class="summary-cell"><span class="mono" style="font-size:10.5px;color:var(--text-secondary)">${escapeHtml((u.permissions || []).join(", "))}</span></td>
+          `;
+          usersTbody.appendChild(tr);
+        });
+      }
+    }
+
+    const auditTbody = document.getElementById("admin-audit-tbody");
+    const auditCnt = document.getElementById("admin-audit-count");
+    const entries = (state.adminAudit && state.adminAudit.entries) || [];
+    if (auditCnt) auditCnt.textContent = `${entries.length} events`;
+    if (auditTbody) {
+      auditTbody.innerHTML = "";
+      if (entries.length === 0) {
+        auditTbody.innerHTML = `<tr><td colspan="4" class="empty-cell">No audit events recorded yet</td></tr>`;
+      } else {
+        entries.forEach(ev => {
+          const eName = String(ev.event || "");
+          const cls = eName.includes("denied") || eName.includes("failed") || eName.includes("rate_limited")
+            ? "crimson"
+            : eName.includes("export")
+              ? "indigo"
+              : eName.includes("logout")
+                ? "amber"
+                : "emerald";
+          const tsShort = String(ev.ts || "").replace("T", " ").slice(11, 19);
+          const tr = document.createElement("tr");
+          tr.innerHTML = `
+            <td class="mono">${escapeHtml(tsShort || "—")}</td>
+            <td><span class="badge ${cls}">${escapeHtml(eName)}</span></td>
+            <td class="mono">${escapeHtml(ev.actor || "—")}</td>
+            <td class="summary-cell">${escapeHtml(ev.detail || "—")}</td>
+          `;
+          auditTbody.appendChild(tr);
+        });
+      }
+    }
+  }
+
+  async function loadAdminGovernance() {
+    if (!isAdmin()) return;
+    const [usersResp, auditResp, dlqResp] = await Promise.all([
+      fetchJsonOrNull("/v1/admin/users"),
+      fetchJsonOrNull("/v1/admin/audit?limit=40"),
+      fetchJsonOrNull("/v1/admin/dlq"),
+    ]);
+    if (usersResp) state.adminUsers = usersResp;
+    if (auditResp) state.adminAudit = auditResp;
+    if (dlqResp) state.adminDlq = dlqResp;
+    renderAdminGovernance();
+  }
+
+  function triggerPredictionsCsvExport() {
+    if (!isAdmin()) return;
+    const routeParam = state.routeId ? `?route_id=${encodeURIComponent(state.routeId)}` : "";
+    const url = `/v1/admin/export/predictions${routeParam}`;
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => loadAdminGovernance(), 700);
+  }
+
+  function stopRealtimeConnections() {
+    if (state.sseSource) {
+      state.sseSource.close();
+      state.sseSource = null;
+    }
+    if (state.syncTimer) {
+      clearTimeout(state.syncTimer);
+      state.syncTimer = null;
+    }
+    if (state.logLiveTimer) {
+      clearInterval(state.logLiveTimer);
+      state.logLiveTimer = null;
+    }
   }
 
   function pageFromPath(pathname) {
@@ -479,13 +707,22 @@
     document.querySelectorAll(".page-view").forEach(el => el.classList.toggle("active", el.id === `page-${key}`));
     document.querySelectorAll(".nav-item").forEach(el => el.classList.toggle("active", el.dataset.page === key));
     document.getElementById("current-page-title").textContent = PAGE_META[key].title;
-    document.getElementById("sidebar").classList.remove("open");
+    const subEl = document.getElementById("sky-hero-subtitle");
+    if (subEl && PAGE_META[key].subtitle) subEl.textContent = PAGE_META[key].subtitle;
+    setMobileSidebarOpen(false);
+    updateRoleUI();
 
     renderActivePage();
     syncLogLiveTimer();
 
+    if (!state.user) return;
+
     if (key === "pipeline") {
-      if (!state.opsLogs) loadOpsLogs();
+      if (isAdmin()) {
+        if (!state.opsOverview) loadDashboard(false);
+        if (!state.opsLogs) loadOpsLogs();
+        loadAdminGovernance();
+      }
     } else {
       const fKey = currentTransitFilterKey();
       if (state.transitDataKey !== fKey) {
@@ -644,6 +881,23 @@
       document.getElementById("ov-flow-bar").style.width = `${Math.min(100, Math.round(avgRatio * 100))}%`;
       document.getElementById("ov-flow-bar").style.background =
         avgRatio >= 0.78 ? "var(--emerald)" : avgRatio >= 0.6 ? "var(--amber)" : "var(--crimson)";
+
+      const srcEl = document.getElementById("ov-flow-source");
+      if (srcEl) {
+        const dualRows = state.corridors.filter(
+          c => c.data_source === "realtime+move" && c.speed_vs_move_delta_pct !== null && c.speed_vs_move_delta_pct !== undefined
+        );
+        const moveOnly = state.corridors.every(c => c.data_source === "move");
+        if (dualRows.length > 0) {
+          const avgDelta = dualRows.reduce((s, c) => s + Number(c.speed_vs_move_delta_pct || 0), 0) / dualRows.length;
+          const sign = avgDelta >= 0 ? "+" : "";
+          srcEl.textContent = `Live + MOVE · ${sign}${avgDelta.toFixed(1)}% vs hist`;
+        } else if (moveOnly) {
+          srcEl.textContent = `TomTom MOVE · ${state.corridors.length} Corridors`;
+        } else {
+          srcEl.textContent = `TomTom Live · ${state.corridors.length} Corridors`;
+        }
+      }
     }
     document.getElementById("ov-inc-badge").textContent = `${state.incidents.length} Inc`;
     document.getElementById("ov-buses-pill").textContent = `${(counts.active_vehicles || state.buses.length || 0).toLocaleString()} buses`;
@@ -723,7 +977,7 @@
             {
               label: "Avg (min)",
               data: diagRoutes.map(r => r.avg_delay),
-              backgroundColor: cssVar("--brand") || "#0066b3",
+              backgroundColor: cssVar("--brand") || "#1565d8",
               borderRadius: 4,
               barPercentage: 0.8
             },
@@ -770,7 +1024,7 @@
           },
           scales: {
             x: { max: Math.ceil(maxX), ticks: { color: tickColor, callback: v => `${v}m` }, grid: { color: gridColor } },
-            y: { ticks: { color: tickColor, font: { family: "'JetBrains Mono', monospace", weight: "700" } }, grid: { display: false } }
+            y: { ticks: { color: tickColor, font: { family: "'Google Sans', sans-serif", weight: "700" } }, grid: { display: false } }
           }
         }
       });
@@ -801,7 +1055,7 @@
           },
           scales: {
             x: { stacked: true, min: 0, max: 100, ticks: { color: tickColor, callback: v => `${v}%` }, grid: { color: gridColor } },
-            y: { stacked: true, ticks: { color: tickColor, font: { family: "'JetBrains Mono', monospace", weight: "700" } }, grid: { display: false } }
+            y: { stacked: true, ticks: { color: tickColor, font: { family: "'Google Sans', sans-serif", weight: "700" } }, grid: { display: false } }
           }
         }
       });
@@ -875,8 +1129,28 @@
         const freeSpd = Number(c.free_flow_speed_kmh || 30);
         const delaySec = Number(c.delay_sec || 0);
         const color = ratio >= 0.78 ? "#059669" : ratio >= 0.55 ? "#d97706" : "#dc2626";
+        const hasMove = c.move_avg_speed_kmh !== null && c.move_avg_speed_kmh !== undefined;
+        let moveFooter = "";
+        if (hasMove && c.data_source === "realtime+move") {
+          const mvSpd = Number(c.move_avg_speed_kmh);
+          const dPct = Number(c.speed_vs_move_delta_pct || 0);
+          const dCol = dPct >= 0 ? "#059669" : dPct <= -15 ? "#dc2626" : "#d97706";
+          const sign = dPct >= 0 ? "+" : "";
+          moveFooter = `
+            <div class="mono" style="display:flex;justify-content:space-between;font-size:11px;margin-top:6px;padding-top:6px;border-top:1px solid var(--border)">
+              <span style="opacity:0.8">MOVE Hist: ${mvSpd.toFixed(0)} km/h</span>
+              <span style="color:${dCol};font-weight:700">${sign}${dPct.toFixed(1)}% vs hist</span>
+            </div>
+          `;
+        } else if (c.data_source === "move") {
+          moveFooter = `
+            <div class="mono" style="font-size:10.5px;margin-top:6px;padding-top:6px;border-top:1px solid var(--border);opacity:0.8">
+              Source: TomTom MOVE (${escapeHtml(c.move_source_type || "stats")})
+            </div>
+          `;
+        }
         const popup = `
-          <div style="font-family:'Plus Jakarta Sans',sans-serif;min-width:205px">
+          <div style="font-family:'Plus Jakarta Sans',sans-serif;min-width:215px">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
               <strong style="font-size:13px">${escapeHtml(c.corridor_name || c.corridor_id)}</strong>
               <span class="mono" style="font-weight:800;color:${color}">${Math.round(ratio * 100)}%</span>
@@ -888,6 +1162,7 @@
               <span>${curSpd.toFixed(0)}/${freeSpd.toFixed(0)} km/h</span>
               <span style="color:${color}">+${delaySec}s</span>
             </div>
+            ${moveFooter}
           </div>
         `;
         const latLngs = parseGeoJsonCoords(c.geometry);
@@ -1028,10 +1303,21 @@
         const tr = document.createElement("tr");
         tr.className = "clickable";
         tr.onclick = () => window.MetroPulse.focusPointOnMap(c.query_lat, c.query_lon, 15);
+        let moveCell = `<span class="mono" style="color:var(--text-muted)">—</span>`;
+        if (c.data_source === "realtime+move" && c.speed_vs_move_delta_pct !== null && c.speed_vs_move_delta_pct !== undefined) {
+          const dPct = Number(c.speed_vs_move_delta_pct);
+          const dCls = dPct >= 0 ? "emerald" : dPct <= -15 ? "crimson" : "amber";
+          const sign = dPct >= 0 ? "+" : "";
+          const mvSpd = Number(c.move_avg_speed_kmh || 0).toFixed(0);
+          moveCell = `<span class="badge ${dCls} mono" title="Historical MOVE avg: ${mvSpd} km/h">${sign}${dPct.toFixed(0)}%</span>`;
+        } else if (c.data_source === "move") {
+          moveCell = `<span class="badge sky mono" title="TomTom MOVE Traffic Stats">MOVE</span>`;
+        }
         tr.innerHTML = `
-          <td style="max-width:155px;overflow:hidden;text-overflow:ellipsis" title="${escapeHtml(c.corridor_name)}"><strong>${escapeHtml(c.corridor_name || c.corridor_id)}</strong></td>
+          <td style="max-width:140px;overflow:hidden;text-overflow:ellipsis" title="${escapeHtml(c.corridor_name)}"><strong>${escapeHtml(c.corridor_name || c.corridor_id)}</strong></td>
           <td class="mono">${Number(c.current_speed_kmh || 0).toFixed(0)}/${Number(c.free_flow_speed_kmh || 0).toFixed(0)}</td>
           <td><span class="badge ${cls} mono">${Math.round(ratio * 100)}%</span></td>
+          <td>${moveCell}</td>
           <td class="mono">+${Math.round(Number(c.delay_sec || 0))}s</td>
         `;
         flowTbody.appendChild(tr);
@@ -1110,7 +1396,7 @@
     const dWrap = document.getElementById("rc-driver-bars");
     dWrap.innerHTML = "";
     drivers.forEach(d => {
-      const col = (CAUSE_COLORS[d.cause] && CAUSE_COLORS[d.cause].hex) || "#0066b3";
+      const col = (CAUSE_COLORS[d.cause] && CAUSE_COLORS[d.cause].hex) || "#1565d8";
       const el = document.createElement("div");
       el.className = "vbar-item";
       el.title = d.description || "";
@@ -1836,6 +2122,7 @@
   }
 
   async function loadOpsLogs(autoInspectLatest = false) {
+    if (!isAdmin()) return;
     const svc = document.getElementById("log-service-filter")?.value || "";
     const exactLvl = document.getElementById("log-level-filter")?.value || "";
     const fmt = document.getElementById("log-format-filter")?.value || "";
@@ -1895,6 +2182,10 @@
   }
 
   function renderPipelinePage() {
+    if (!isAdmin()) {
+      updateRoleUI();
+      return;
+    }
     const st = state.streamStatus || {};
     const ops = state.opsOverview || {};
     const mon = ops.monitor || {};
@@ -2259,7 +2550,7 @@
           {
             label: "Avg (s)",
             data: byJob.slice(0, 6).map(j => Number(j.avg_duration_sec || 0)),
-            backgroundColor: cssVar("--brand") || "#0066b3",
+            backgroundColor: cssVar("--brand") || "#1565d8",
             borderRadius: 4,
             maxBarThickness: 18,
           },
@@ -2448,6 +2739,7 @@
     if (state.opsLogs) {
       renderOpsLogsTable();
     }
+    renderAdminGovernance();
   }
 
   // --------------------------------------------------------------------------
@@ -2515,8 +2807,10 @@
   }
 
   async function loadDashboard(zoomToBuses = false) {
+    if (!state.user) return;
     if (document.hidden && !zoomToBuses) return;
     const streamResp = await fetchJsonOrNull("/v1/stream/status");
+    if (!state.user) return;
     state.streamStatus = streamResp;
     const fresh = (streamResp && streamResp.freshness) || {};
     const maxDate = fresh.max_service_date || "2026-11-22";
@@ -2532,8 +2826,12 @@
     const endDate = document.getElementById("end-date").value || maxDate;
     const routeParam = state.routeId ? `&route_id=${encodeURIComponent(state.routeId)}` : "";
 
-    // Page-Scoped Fetching: when viewing /pipeline, avoid firing heavy GPS/route queries on every SSE push
+    // Page-Scoped Fetching: when viewing /pipeline as Admin, avoid firing heavy GPS/route queries on every SSE push
     if (state.page === "pipeline") {
+      if (!isAdmin()) {
+        renderActivePage(false);
+        return;
+      }
       const needIncSummary = !state.rootCause;
       const [opsResp, incResp, rcResp] = await Promise.all([
         fetchJsonOrNull("/v1/ops/overview"),
@@ -2548,6 +2846,7 @@
       if (!state.opsLogs || (state.logLiveEnabled && !state.logLivePausedByInspect)) {
         loadOpsLogs(false);
       }
+      loadAdminGovernance();
       return;
     }
 
@@ -2570,7 +2869,7 @@
       fetchJsonOrNull("/v1/traffic/incidents?limit=200"),
       fetchJsonOrNull(`/v1/buses/live?limit=600${routeParam}`),
       fetchJsonOrNull(`/v1/analytics/root-cause?start_date=${startDate}&end_date=${endDate}${routeParam}`),
-      fetchJsonOrNull("/v1/ops/overview")
+      isAdmin() ? fetchJsonOrNull("/v1/ops/overview") : Promise.resolve(null)
     ]);
 
     state.routeRows = (delayResp && delayResp.data) || [];
@@ -2611,6 +2910,7 @@
       state.sseSource.close();
       state.sseSource = null;
     }
+    if (!state.user) return;
     const dot = document.getElementById("sse-dot");
     const lbl = document.getElementById("sse-status-label");
     const tDot = document.getElementById("ticker-dot");
@@ -2659,17 +2959,191 @@
   }
 
   // --------------------------------------------------------------------------
+  // Authentication Flow (Login, Logout, Role Switch, Session Bootstrap)
+  // --------------------------------------------------------------------------
+  const DEMO_ACCOUNTS = {
+    admin: { identifier: "admin@metropulse.dc", pass: "Admin@Metro2026!" },
+    user: { identifier: "analyst@metropulse.dc", pass: "Analyst@Metro2026!" }
+  };
+
+  function fillDemoCredentials(roleKey) {
+    const preset = DEMO_ACCOUNTS[roleKey];
+    if (!preset) return;
+    const idInput = document.getElementById("login-identifier");
+    const pwInput = document.getElementById("login-password");
+    if (idInput) idInput.value = preset.identifier;
+    if (pwInput) pwInput.value = preset.pass;
+    showLoginError("");
+    document.getElementById("login-submit-btn")?.focus();
+  }
+
+  async function enterAuthenticatedApp(targetPage = null) {
+    updateRoleUI();
+    setAuthView("authenticated");
+    const rawPage = targetPage || state.intendedPage || pageFromPath(window.location.pathname);
+    const startPage = rawPage === "pipeline" && !isAdmin() ? "overview" : rawPage;
+    state.intendedPage = null;
+    navigateTo(startPage, { pushState: true });
+    await populateRoutesDropdown();
+    await loadDashboard(false);
+    connectSSE();
+  }
+
+  async function handleLoginSubmit(ev) {
+    ev.preventDefault();
+    const idInput = document.getElementById("login-identifier");
+    const pwInput = document.getElementById("login-password");
+    const remInput = document.getElementById("login-remember");
+    const submitBtn = document.getElementById("login-submit-btn");
+    const spinner = document.getElementById("login-spinner");
+    const submitLbl = document.getElementById("login-submit-label");
+
+    const identifier = (idInput?.value || "").trim();
+    const password = pwInput?.value || "";
+    if (!identifier || !password) {
+      showLoginError("Please enter both your email/username and password.");
+      (!identifier ? idInput : pwInput)?.focus();
+      return;
+    }
+
+    showLoginError("");
+    if (submitBtn) submitBtn.disabled = true;
+    if (spinner) spinner.style.display = "inline-block";
+    if (submitLbl) submitLbl.textContent = "Signing in…";
+
+    try {
+      const res = await fetch("/v1/auth/login", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          identifier,
+          password,
+          remember: Boolean(remInput?.checked ?? true)
+        })
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok || !body.authenticated || !body.user) {
+        showLoginError(body.detail || "Sign-in failed. Please verify your credentials.");
+        return;
+      }
+      state.user = body.user;
+      if (pwInput) pwInput.value = "";
+      await enterAuthenticatedApp();
+    } catch (_err) {
+      showLoginError("Unable to reach authentication service. Check that serving-api is running.");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+      if (spinner) spinner.style.display = "none";
+      if (submitLbl) submitLbl.textContent = "Sign In";
+    }
+  }
+
+  async function handleLogout({ prefillAdmin = false } = {}) {
+    stopRealtimeConnections();
+    try {
+      await fetch("/v1/auth/logout", { method: "POST", credentials: "same-origin" });
+    } catch (_e) {}
+    state.user = null;
+    state.opsOverview = null;
+    state.opsLogs = null;
+    state.adminUsers = null;
+    state.adminAudit = null;
+    state.adminDlq = null;
+    state.transitDataKey = null;
+    setMobileSidebarOpen(false);
+    setAuthView("guest");
+    showLoginError("");
+    if (window.location.pathname !== "/login") {
+      window.history.pushState({ page: "login" }, "", "/login");
+    }
+    if (prefillAdmin) {
+      fillDemoCredentials("admin");
+    } else {
+      const pwInput = document.getElementById("login-password");
+      if (pwInput) pwInput.value = "";
+      document.getElementById("login-identifier")?.focus();
+    }
+  }
+
+  async function checkSessionOnBoot() {
+    const rawPath = (window.location.pathname || "/").replace(/\/+$/, "") || "/";
+    if (rawPath !== "/login") {
+      state.intendedPage = pageFromPath(rawPath);
+    }
+    try {
+      const res = await fetch("/v1/auth/me", { credentials: "same-origin" });
+      const data = res.ok ? await res.json() : null;
+      if (data && data.authenticated && data.user) {
+        state.user = data.user;
+        await enterAuthenticatedApp(rawPath === "/login" ? "overview" : pageFromPath(rawPath));
+        return;
+      }
+    } catch (_e) {}
+
+    state.user = null;
+    setAuthView("guest");
+    if (window.location.pathname !== "/login") {
+      window.history.replaceState({ page: "login" }, "", "/login");
+    }
+    document.getElementById("login-identifier")?.focus();
+  }
+
+  // --------------------------------------------------------------------------
   // Event Bindings & Bootstrap
   // --------------------------------------------------------------------------
   function bindEvents() {
+    document.getElementById("login-form")?.addEventListener("submit", handleLoginSubmit);
+    document.getElementById("demo-fill-admin")?.addEventListener("click", () => fillDemoCredentials("admin"));
+    document.getElementById("demo-fill-analyst")?.addEventListener("click", () => fillDemoCredentials("user"));
+    document.getElementById("toggle-password-btn")?.addEventListener("click", () => {
+      const pw = document.getElementById("login-password");
+      const btn = document.getElementById("toggle-password-btn");
+      const showIc = document.getElementById("eye-icon-show");
+      const hideIc = document.getElementById("eye-icon-hide");
+      if (!pw) return;
+      const reveal = pw.type === "password";
+      pw.type = reveal ? "text" : "password";
+      if (btn) {
+        btn.setAttribute("aria-pressed", String(reveal));
+        btn.setAttribute("aria-label", reveal ? "Hide password" : "Show password");
+      }
+      if (showIc) showIc.style.display = reveal ? "none" : "block";
+      if (hideIc) hideIc.style.display = reveal ? "block" : "none";
+    });
+
+    document.getElementById("logout-btn")?.addEventListener("click", () => handleLogout());
+    document.getElementById("locked-go-overview-btn")?.addEventListener("click", () => navigateTo("overview"));
+    document.getElementById("locked-switch-admin-btn")?.addEventListener("click", () => {
+      state.intendedPage = "pipeline";
+      handleLogout({ prefillAdmin: true });
+    });
+    document.getElementById("ml-export-csv-btn")?.addEventListener("click", triggerPredictionsCsvExport);
+    document.getElementById("admin-export-csv-btn")?.addEventListener("click", triggerPredictionsCsvExport);
+    document.getElementById("admin-refresh-gov-btn")?.addEventListener("click", () => loadAdminGovernance());
+
     document.querySelectorAll(".nav-item").forEach(btn => {
       btn.addEventListener("click", () => navigateTo(btn.dataset.page));
     });
-    window.addEventListener("popstate", () => navigateTo(pageFromPath(window.location.pathname), { pushState: false }));
-    document.getElementById("mobile-menu-btn").addEventListener("click", () => document.getElementById("sidebar").classList.toggle("open"));
+    window.addEventListener("popstate", () => {
+      if (!state.user) return;
+      navigateTo(pageFromPath(window.location.pathname), { pushState: false });
+    });
+    document.getElementById("mobile-menu-btn")?.addEventListener("click", () => {
+      const isOpen = document.getElementById("sidebar")?.classList.contains("open");
+      setMobileSidebarOpen(!isOpen);
+    });
+    document.getElementById("sidebar-backdrop")?.addEventListener("click", () => setMobileSidebarOpen(false));
+    document.addEventListener("keydown", e => {
+      if (e.key === "Escape") setMobileSidebarOpen(false);
+    });
 
-    document.getElementById("theme-light-btn").addEventListener("click", () => applyTheme("light"));
-    document.getElementById("theme-dark-btn").addEventListener("click", () => applyTheme("dark"));
+    ["theme-light-btn", "auth-theme-light-btn"].forEach(id => {
+      document.getElementById(id)?.addEventListener("click", () => applyTheme("light"));
+    });
+    ["theme-dark-btn", "auth-theme-dark-btn"].forEach(id => {
+      document.getElementById(id)?.addEventListener("click", () => applyTheme("dark"));
+    });
 
     document.getElementById("route-filter").addEventListener("change", e => selectRoute(e.target.value));
     document.getElementById("clear-route-btn").addEventListener("click", () => selectRoute(""));
@@ -2839,7 +3313,7 @@
     });
     document.addEventListener("visibilitychange", () => {
       syncLogLiveTimer();
-      if (!document.hidden && state.sseEnabled) {
+      if (!document.hidden && state.sseEnabled && state.user) {
         loadDashboard(false);
       }
     });
@@ -2848,9 +3322,6 @@
   document.addEventListener("DOMContentLoaded", async () => {
     applyTheme(state.theme, false);
     bindEvents();
-    navigateTo(pageFromPath(window.location.pathname), { pushState: false });
-    await populateRoutesDropdown();
-    await loadDashboard(false);
-    connectSSE();
+    await checkSessionOnBoot();
   });
 })();

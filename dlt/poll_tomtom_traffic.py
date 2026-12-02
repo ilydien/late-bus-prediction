@@ -1,22 +1,30 @@
-"""Live & Historical TomTom Traffic Poller (Dual-Mode: Real-Time Traffic API + TomTom MOVE Traffic Stats API).
+"""Live & Historical TomTom Traffic Poller (Dual-Key / Simultaneous Mode: Real-Time Traffic API + TomTom MOVE Traffic Stats API).
 
 Supports two TomTom API families under `api.tomtom.com` via `TOMTOM_API_MODE`:
-  1. `realtime` (TomTom Developer Portal keys):
+  1. `realtime` (TomTom Developer Portal key — `TOMTOM_API_KEY`):
      - Traffic Flow Segment Data v4 (`/traffic/services/4/flowSegmentData/absolute/{zoom}/json`)
      - Traffic Incidents API v5 (`/traffic/services/5/incidentDetails`)
-  2. `move_trafficstats` (TomTom MOVE Portal keys):
+  2. `move_trafficstats` (TomTom MOVE Portal key — `TOMTOM_MOVE_API_KEY` or `TOMTOM_API_KEY`):
      - Available Maps v2 (`POST /traffic/trafficstats/maps/2`)
      - Job Search v1 (`GET /traffic/trafficstats/job/search/1`)
      - Job Status v1 (`GET /traffic/trafficstats/status/1/{jobId}`)
      - Route Analysis v1 (`POST /traffic/trafficstats/routeanalysis/1` via `--submit-move-job`
        or `TOMTOM_MOVE_AUTO_SUBMIT=true`)
-  3. `auto` (default):
-     - Automatically detects whether `TOMTOM_API_KEY` is authorized for Real-Time
-       Traffic API or TomTom MOVE Traffic Stats API and caches the detected mode.
+  3. `both`:
+     - Runs BOTH Real-Time (`TOMTOM_API_KEY`) and TomTom MOVE (`TOMTOM_MOVE_API_KEY`)
+       in the same polling cycle, isolating outputs into separate Bronze prefixes
+       so MOVE historical stats never overwrite live real-time speeds.
+  4. `auto` (default):
+     - If both `TOMTOM_API_KEY` and `TOMTOM_MOVE_API_KEY` are set (and distinct),
+       automatically runs BOTH simultaneously (`both`).
+     - If only `TOMTOM_MOVE_API_KEY` is set, runs `move_trafficstats`.
+     - If only `TOMTOM_API_KEY` is set, auto-detects whether it belongs to Real-Time
+       or MOVE Traffic Stats and caches the detected mode.
 
 Writes gzipped JSONL bronze objects to SeaweedFS:
   s3://traffic/tomtom/flow/date=YYYY-MM-DD/flow_<ts>_<hash>.jsonl.gz
   s3://traffic/tomtom/incidents/date=YYYY-MM-DD/incidents_<ts>_<hash>.jsonl.gz
+  s3://traffic/tomtom/move_stats/date=YYYY-MM-DD/move_stats_<ts>_<hash>.jsonl.gz
 """
 
 from __future__ import annotations
@@ -747,8 +755,14 @@ def normalize_move_trafficstats_report(
     corridors: list[dict[str, Any]],
     snapshot_dt: datetime,
     source_file: str,
+    *,
+    job_id: str | None = None,
+    map_version: str | None = None,
+    period_start_date: str | None = None,
+    period_end_date: str | None = None,
+    move_source_type: str = "route_analysis",
 ) -> list[dict[str, Any]]:
-    """Convert a TomTom MOVE Traffic Stats JSON report into `tomtom_flow_segment` records."""
+    """Convert a TomTom MOVE Traffic Stats JSON report into `tomtom_move_corridor_stats` records."""
     snap_utc = snapshot_dt.astimezone(timezone.utc)
     snap_iso = snap_utc.isoformat()
     service_date, hour_local, dow_local = _local_calendar(snap_utc)
@@ -896,9 +910,53 @@ def normalize_move_trafficstats_report(
                 "road_closure": False,
                 "geometry": geom_str,
                 "source_file": source_file,
+                "move_job_id": str(job_id) if job_id is not None else "",
+                "move_source_type": move_source_type,
+                "sample_size": int(total_samples),
+                "map_version": map_version,
+                "period_start_date": period_start_date,
+                "period_end_date": period_end_date,
             }
         )
     return records
+
+
+def resolve_poll_plan(
+    api_key: str,
+    move_api_key: str = "",
+    corridor: dict[str, Any] | None = None,
+    configured_mode: str = "auto",
+) -> list[tuple[str, str]]:
+    """Return ordered list of `(mode, key)` steps to execute in one poll cycle."""
+    rt_key = (api_key or "").strip()
+    mv_key = (move_api_key or "").strip()
+    mode = (configured_mode or "auto").strip().lower()
+
+    if mode == "both":
+        plan: list[tuple[str, str]] = []
+        if rt_key:
+            plan.append(("realtime", rt_key))
+        effective_mv = mv_key or rt_key
+        if effective_mv:
+            plan.append(("move_trafficstats", effective_mv))
+        return plan
+
+    if mode == "realtime":
+        return [("realtime", rt_key)] if rt_key else []
+
+    if mode == "move_trafficstats":
+        effective_mv = mv_key or rt_key
+        return [("move_trafficstats", effective_mv)] if effective_mv else []
+
+    # mode == "auto"
+    if rt_key and mv_key and rt_key != mv_key:
+        return [("realtime", rt_key), ("move_trafficstats", mv_key)]
+    if mv_key and not rt_key:
+        return [("move_trafficstats", mv_key)]
+    if rt_key:
+        detected = detect_api_mode(rt_key, corridor=corridor, configured_mode="auto")
+        return [(detected, rt_key)]
+    return []
 
 
 def detect_api_mode(
@@ -1129,8 +1187,26 @@ def run_move_trafficstats_cycle(
             if not dl_url:
                 continue
             report = _http_request_json(dl_url, timeout=60)
+            date_ranges = (
+                status_payload.get("dateRanges")
+                or (report.get("dateRanges") if isinstance(report, dict) else None)
+                or []
+            )
+            p_start = start_date or os.environ.get("TOMTOM_MOVE_START_DATE")
+            p_end = end_date or os.environ.get("TOMTOM_MOVE_END_DATE")
+            if isinstance(date_ranges, list) and date_ranges and isinstance(date_ranges[0], dict):
+                p_start = date_ranges[0].get("startDate") or p_start
+                p_end = date_ranges[0].get("endDate") or p_end
             recs = normalize_move_trafficstats_report(
-                report, target_corridors, snapshot_dt, source_file=""
+                report,
+                target_corridors,
+                snapshot_dt,
+                source_file="",
+                job_id=jid,
+                map_version=latest_map,
+                period_start_date=p_start,
+                period_end_date=p_end,
+                move_source_type="route_analysis",
             )
             if recs:
                 flow_records.extend(recs)
@@ -1185,22 +1261,49 @@ def run_move_trafficstats_cycle(
                     "road_closure": False,
                     "geometry": geom_str,
                     "source_file": "",
+                    "move_job_id": "baseline",
+                    "move_source_type": "baseline",
+                    "sample_size": 0,
+                    "map_version": latest_map,
+                    "period_start_date": start_date or os.environ.get("TOMTOM_MOVE_START_DATE"),
+                    "period_end_date": end_date or os.environ.get("TOMTOM_MOVE_END_DATE"),
                 }
             )
 
     if flow_records and not dry_run:
+        run_id = run_log.new_run_id() if run_log is not None else f"tomtom-move-{int(time.time())}"
+        if run_log is not None:
+            run_log.safe_start_run(
+                run_id,
+                "tomtom_move_poller",
+                "bronze",
+                input_datasets=["tomtom.move_trafficstats"],
+                output_datasets=[f"s3://{bucket}/tomtom/move_stats"],
+                source_manifest={
+                    "corridors": len(target_corridors),
+                    "latest_map": latest_map,
+                    "snapshot_ts": snapshot_dt.isoformat(),
+                },
+            )
         client = s3_client if s3_client is not None else _s3_client()
-        flow_key, flow_bytes = upload_bronze_jsonl_gz(
-            bucket, "flow", flow_records, snapshot_dt, s3_client=client
+        move_key, move_bytes = upload_bronze_jsonl_gz(
+            bucket, "move_stats", flow_records, snapshot_dt, s3_client=client
         )
-        uploaded_keys.append(flow_key)
+        uploaded_keys.append(move_key)
         logger.info(
-            "Uploaded TomTom MOVE flow report s3://%s/%s (%d rows, %d bytes)",
+            "Uploaded TomTom MOVE stats report s3://%s/%s (%d rows, %d bytes)",
             bucket,
-            flow_key,
+            move_key,
             len(flow_records),
-            flow_bytes,
+            move_bytes,
         )
+        if run_log is not None:
+            run_log.safe_finish_run(
+                run_id,
+                "success",
+                row_counts={"tomtom_move_records": len(flow_records)},
+                output_datasets=[f"s3://{bucket}/{move_key}"],
+            )
 
     move_state["ingested_job_ids"] = sorted(ingested_ids)
     move_state["tracked_job_ids"] = candidate_ids
@@ -1212,6 +1315,11 @@ def run_move_trafficstats_cycle(
             time.time(),
             {"stream": "traffic-bronze", "source": "tomtom-move"},
         )
+        push_metric(
+            "wmata_tomtom_records_ingested_total",
+            len(flow_records),
+            {"kind": "move_stats"},
+        )
 
     return {
         "status": "ok" if flow_records else "move_ready",
@@ -1221,12 +1329,13 @@ def run_move_trafficstats_cycle(
         "latest_map_version": latest_map,
         "active_jobs": active_jobs,
         "flow_records": len(flow_records),
+        "move_records": len(flow_records),
         "incident_records": 0,
         "uploaded_keys": uploaded_keys,
     }
 
 
-def run_poll_cycle(
+def _run_realtime_cycle(
     api_key: str,
     bucket: str = "traffic",
     corridors: list[dict[str, Any]] | None = None,
@@ -1236,29 +1345,9 @@ def run_poll_cycle(
     max_daily_requests: int = 2450,
     dry_run: bool = False,
     s3_client: Any = None,
-    api_mode: str = "auto",
-    move_state_path: str = "/work/tomtom_move_state.json",
-    submit_move_job: bool = False,
 ) -> dict[str, Any]:
-    """Execute one poll cycle in `realtime` or `move_trafficstats` mode."""
+    """Execute one TomTom Real-Time Traffic API (Flow v4 + Incidents v5) poll cycle."""
     target_corridors = corridors if corridors is not None else load_corridors()
-    resolved_mode = detect_api_mode(
-        api_key,
-        corridor=target_corridors[0] if target_corridors else DEFAULT_CORRIDORS[0],
-        configured_mode=api_mode,
-    )
-    if resolved_mode == "move_trafficstats":
-        return run_move_trafficstats_cycle(
-            api_key=api_key,
-            bucket=bucket,
-            corridors=target_corridors,
-            bbox=bbox,
-            move_state_path=move_state_path,
-            submit_job=submit_move_job,
-            dry_run=dry_run,
-            s3_client=s3_client,
-        )
-
     snapshot_dt = datetime.now(timezone.utc)
     quota = load_quota_state(quota_path)
     needed_requests = len(target_corridors) + 1
@@ -1420,15 +1509,139 @@ def run_poll_cycle(
         raise
 
 
+def run_poll_cycle(
+    api_key: str,
+    bucket: str = "traffic",
+    corridors: list[dict[str, Any]] | None = None,
+    bbox: str = DEFAULT_BBOX,
+    zoom: int = 10,
+    quota_path: str = "/work/tomtom_quota_state.json",
+    max_daily_requests: int = 2450,
+    dry_run: bool = False,
+    s3_client: Any = None,
+    api_mode: str = "auto",
+    move_state_path: str = "/work/tomtom_move_state.json",
+    submit_move_job: bool = False,
+    move_api_key: str = "",
+) -> dict[str, Any]:
+    """Execute one poll cycle in `realtime`, `move_trafficstats`, or simultaneous `both` mode."""
+    target_corridors = corridors if corridors is not None else load_corridors()
+    sample_corridor = target_corridors[0] if target_corridors else DEFAULT_CORRIDORS[0]
+    plan = resolve_poll_plan(
+        api_key=api_key,
+        move_api_key=move_api_key,
+        corridor=sample_corridor,
+        configured_mode=api_mode,
+    )
+    if not plan:
+        raise RuntimeError(
+            "No TomTom API key configured (set TOMTOM_API_KEY and/or TOMTOM_MOVE_API_KEY)"
+        )
+
+    if len(plan) == 1:
+        step_mode, step_key = plan[0]
+        if step_mode == "move_trafficstats":
+            return run_move_trafficstats_cycle(
+                api_key=step_key,
+                bucket=bucket,
+                corridors=target_corridors,
+                bbox=bbox,
+                move_state_path=move_state_path,
+                submit_job=submit_move_job,
+                dry_run=dry_run,
+                s3_client=s3_client,
+            )
+        return _run_realtime_cycle(
+            api_key=step_key,
+            bucket=bucket,
+            corridors=target_corridors,
+            bbox=bbox,
+            zoom=zoom,
+            quota_path=quota_path,
+            max_daily_requests=max_daily_requests,
+            dry_run=dry_run,
+            s3_client=s3_client,
+        )
+
+    # Simultaneous dual-source mode (`both` or `auto` with distinct realtime + MOVE keys)
+    snapshot_dt = datetime.now(timezone.utc)
+    rt_res: dict[str, Any] | None = None
+    mv_res: dict[str, Any] | None = None
+    rt_err: str | None = None
+    mv_err: str | None = None
+
+    for step_mode, step_key in plan:
+        if step_mode == "realtime":
+            try:
+                rt_res = _run_realtime_cycle(
+                    api_key=step_key,
+                    bucket=bucket,
+                    corridors=target_corridors,
+                    bbox=bbox,
+                    zoom=zoom,
+                    quota_path=quota_path,
+                    max_daily_requests=max_daily_requests,
+                    dry_run=dry_run,
+                    s3_client=s3_client,
+                )
+            except Exception as exc:  # noqa: BLE001
+                rt_err = str(exc)
+                logger.warning("TomTom Real-Time step failed in dual mode: %s", exc)
+        elif step_mode == "move_trafficstats":
+            try:
+                mv_res = run_move_trafficstats_cycle(
+                    api_key=step_key,
+                    bucket=bucket,
+                    corridors=target_corridors,
+                    bbox=bbox,
+                    move_state_path=move_state_path,
+                    submit_job=submit_move_job,
+                    dry_run=dry_run,
+                    s3_client=s3_client,
+                )
+            except Exception as exc:  # noqa: BLE001
+                mv_err = str(exc)
+                logger.warning("TomTom MOVE step failed in dual mode: %s", exc)
+
+    if rt_res is None and mv_res is None:
+        raise RuntimeError(
+            f"Both TomTom Real-Time ({rt_err}) and MOVE ({mv_err}) failed"
+        )
+
+    uploaded_keys = list((rt_res or {}).get("uploaded_keys", [])) + list(
+        (mv_res or {}).get("uploaded_keys", [])
+    )
+    rt_ok = rt_res is not None and rt_res.get("status") == "ok"
+    mv_ok = mv_res is not None and mv_res.get("status") in ("ok", "move_ready")
+    if rt_ok and mv_ok:
+        overall_status = "ok"
+    elif rt_res is not None and rt_res.get("status") == "quota_throttled" and mv_ok:
+        overall_status = "ok_move_fallback"
+    else:
+        overall_status = "partial_ok"
+
+    return {
+        "status": overall_status,
+        "api_mode": "both",
+        "snapshot_ts": snapshot_dt.isoformat(),
+        "flow_records": int((rt_res or {}).get("flow_records", 0)),
+        "incident_records": int((rt_res or {}).get("incident_records", 0)),
+        "move_records": int((mv_res or {}).get("move_records", 0)),
+        "uploaded_keys": uploaded_keys,
+        "realtime": rt_res if rt_res is not None else {"status": "error", "error": rt_err},
+        "move_trafficstats": mv_res if mv_res is not None else {"status": "error", "error": mv_err},
+    }
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Dual-mode TomTom traffic poller -> SeaweedFS Bronze")
+    ap = argparse.ArgumentParser(description="Dual-key TomTom traffic poller (Real-Time + MOVE) -> SeaweedFS Bronze")
     ap.add_argument("--once", action="store_true", help="Run a single poll cycle and exit")
     ap.add_argument("--dry-run", action="store_true", help="Fetch from TomTom without writing to S3")
     ap.add_argument(
         "--mode",
-        choices=["auto", "realtime", "move_trafficstats"],
+        choices=["auto", "realtime", "move_trafficstats", "both"],
         default=os.environ.get("TOMTOM_API_MODE", "auto"),
-        help="TomTom API mode: auto (default), realtime, or move_trafficstats",
+        help="TomTom API mode: auto (default), realtime, move_trafficstats, or both",
     )
     ap.add_argument(
         "--submit-move-job",
@@ -1466,10 +1679,11 @@ def main() -> int:
 
     while not stop:
         api_key = os.environ.get("TOMTOM_API_KEY", "").strip()
-        if not api_key:
+        move_api_key = os.environ.get("TOMTOM_MOVE_API_KEY", "").strip()
+        if not api_key and not move_api_key:
             write_heartbeat(heartbeat_path, "waiting_for_api_key")
             logger.warning(
-                "TOMTOM_API_KEY is not set; set TOMTOM_API_KEY in .env to enable TomTom polling"
+                "Neither TOMTOM_API_KEY nor TOMTOM_MOVE_API_KEY is set; configure at least one in .env to enable TomTom polling"
             )
             if args.once:
                 return 1
@@ -1484,6 +1698,7 @@ def main() -> int:
                 with track_job("tomtom-poller", "tomtom_poll", domain="traffic", layer="bronze"):
                     result = run_poll_cycle(
                         api_key=api_key,
+                        move_api_key=move_api_key,
                         bucket=bucket,
                         bbox=bbox,
                         zoom=zoom,
@@ -1497,6 +1712,7 @@ def main() -> int:
             else:
                 result = run_poll_cycle(
                     api_key=api_key,
+                    move_api_key=move_api_key,
                     bucket=bucket,
                     bbox=bbox,
                     zoom=zoom,

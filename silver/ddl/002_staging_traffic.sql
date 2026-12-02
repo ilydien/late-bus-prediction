@@ -21,3 +21,7 @@ CREATE TABLE IF NOT EXISTS public.tomtom_flow_segment_staging (
 CREATE TABLE IF NOT EXISTS public.tomtom_traffic_incident_staging (
     LIKE public.tomtom_traffic_incident INCLUDING DEFAULTS
 );
+
+CREATE TABLE IF NOT EXISTS public.tomtom_move_corridor_stats_staging (
+    LIKE public.tomtom_move_corridor_stats INCLUDING DEFAULTS
+);

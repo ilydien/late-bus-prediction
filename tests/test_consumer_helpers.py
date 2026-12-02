@@ -38,6 +38,7 @@ from dlt.poll_tomtom_traffic import (
     normalize_flow_record,
     normalize_incident_records,
     normalize_move_trafficstats_report,
+    resolve_poll_plan,
     run_poll_cycle,
 )
 from seaweedfs.bridge.app import enrich_envelope
@@ -54,6 +55,16 @@ class ConsumerHelpersTest(unittest.TestCase):
         self.assertFalse(wanted("traffic", "ddot/taz/a.json"))
         self.assertTrue(
             wanted("traffic", "tomtom/flow/date=2026-11-21/flow_20261121T120000Z_abc.jsonl.gz")
+        )
+        self.assertTrue(
+            wanted("traffic", "tomtom/move_stats/date=2026-11-21/move_stats_20261121T120000Z_abc.jsonl.gz")
+        )
+        self.assertFalse(
+            is_live_stream_event(
+                "traffic",
+                "tomtom/move_stats/date=2026-11-21/move_stats_20261121T120000Z_abc.jsonl.gz",
+                {},
+            )
         )
         self.assertTrue(
             wanted(
@@ -688,6 +699,124 @@ class ConsumerHelpersTest(unittest.TestCase):
         self.assertEqual(order, ["truncate", "spark:1", "merge:run-42"])
         self.assertEqual(out["spark"]["wmata_files"], 1)
         self.assertEqual(out["merge"]["wmata.bus_trip_snapshot"]["merged"], 10)
+
+    def test_tomtom_simultaneous_both_mode_and_fallback(self):
+        _DETECTED_MODE_CACHE.clear()
+        sample_corridors = [DEFAULT_CORRIDORS[0], DEFAULT_CORRIDORS[1]]
+
+        # Auto-mode with two distinct keys plans BOTH realtime + move_trafficstats
+        plan_both = resolve_poll_plan("rt-key", "mv-key", sample_corridors[0], "auto")
+        self.assertEqual(plan_both, [("realtime", "rt-key"), ("move_trafficstats", "mv-key")])
+
+        # Auto-mode with only move_api_key plans move_trafficstats
+        plan_mv = resolve_poll_plan("", "mv-key", sample_corridors[0], "auto")
+        self.assertEqual(plan_mv, [("move_trafficstats", "mv-key")])
+
+        fake_flow = {
+            "flowSegmentData": {
+                "frc": "FRC2",
+                "currentSpeed": 22,
+                "freeFlowSpeed": 40,
+                "currentTravelTime": 180,
+                "freeFlowTravelTime": 100,
+                "confidence": 0.95,
+                "roadClosure": False,
+                "coordinates": {"coordinate": [{"latitude": 38.91, "longitude": -77.03}]},
+            }
+        }
+        fake_inc = {
+            "incidents": [
+                {
+                    "type": "Feature",
+                    "geometry": {"type": "Point", "coordinates": [-77.03, 38.91]},
+                    "properties": {
+                        "id": "inc-dual-1",
+                        "iconCategory": 6,
+                        "magnitudeOfDelay": 2,
+                        "delay": 120,
+                        "length": 300,
+                        "roadNumbers": ["16th St NW"],
+                        "events": [{"description": "Jam", "code": 101}],
+                    },
+                }
+            ]
+        }
+        sample_maps = {"maps": [{"mapType": "GENESIS", "mapVersion": "2026.09"}]}
+        sample_search = {"content": [{"jobId": 7777, "jobState": "DONE"}]}
+        sample_status = {
+            "jobId": 7777,
+            "jobState": "DONE",
+            "urls": ["https://api.tomtom.com/traffic/trafficstats/download/1/7777.json"],
+        }
+        sample_move_report = {
+            "routes": [
+                {
+                    "name": sample_corridors[0]["corridor_id"],
+                    "segmentResults": [
+                        {
+                            "frc": 2,
+                            "speedLimit": 45,
+                            "segmentTimeResults": [
+                                {"timeSet": 0, "harmonicAverageSpeed": 40.0, "averageTravelTime": 100.0, "sampleSize": 200},
+                                {"timeSet": 1, "harmonicAverageSpeed": 28.0, "averageTravelTime": 150.0, "sampleSize": 350},
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+
+        mock_s3 = MagicMock()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            quota_file = f"{tmpdir}/quota.json"
+            move_state_file = f"{tmpdir}/move_state.json"
+            with (
+                patch("dlt.poll_tomtom_traffic.fetch_flow_segment", return_value=fake_flow),
+                patch("dlt.poll_tomtom_traffic.fetch_incidents", return_value=fake_inc),
+                patch("dlt.poll_tomtom_traffic.fetch_move_available_maps", return_value=sample_maps),
+                patch("dlt.poll_tomtom_traffic.fetch_move_job_search", return_value=sample_search),
+                patch("dlt.poll_tomtom_traffic.fetch_move_job_status", return_value=sample_status),
+                patch("dlt.poll_tomtom_traffic._http_request_json", return_value=sample_move_report),
+                patch("dlt.poll_tomtom_traffic.push_metric", None),
+                patch("dlt.poll_tomtom_traffic.inc_counter", None),
+                patch("dlt.poll_tomtom_traffic.run_log", None),
+            ):
+                res = run_poll_cycle(
+                    api_key="rt-key",
+                    move_api_key="mv-key",
+                    bucket="traffic",
+                    corridors=sample_corridors,
+                    quota_path=quota_file,
+                    move_state_path=move_state_file,
+                    api_mode="auto",
+                    s3_client=mock_s3,
+                )
+                self.assertEqual(res["api_mode"], "both")
+                self.assertEqual(res["status"], "ok")
+                self.assertEqual(res["flow_records"], 2)
+                self.assertEqual(res["incident_records"], 1)
+                self.assertEqual(res["move_records"], 1)
+                self.assertEqual(len(res["uploaded_keys"]), 3)
+                self.assertTrue(any("/flow/" in k for k in res["uploaded_keys"]))
+                self.assertTrue(any("/incidents/" in k for k in res["uploaded_keys"]))
+                self.assertTrue(any("/move_stats/" in k for k in res["uploaded_keys"]))
+
+                # Resilience: when real-time hits daily quota, MOVE still completes cleanly
+                res_fallback = run_poll_cycle(
+                    api_key="rt-key",
+                    move_api_key="mv-key",
+                    bucket="traffic",
+                    corridors=sample_corridors,
+                    quota_path=quota_file,
+                    max_daily_requests=1,
+                    move_state_path=move_state_file,
+                    api_mode="both",
+                    s3_client=mock_s3,
+                )
+                self.assertEqual(res_fallback["api_mode"], "both")
+                self.assertEqual(res_fallback["status"], "ok_move_fallback")
+                self.assertEqual(res_fallback["realtime"]["status"], "quota_throttled")
+                self.assertEqual(res_fallback["move_trafficstats"]["status"], "move_ready")
 
 
 if __name__ == "__main__":

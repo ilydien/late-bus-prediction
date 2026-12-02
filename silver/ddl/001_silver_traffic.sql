@@ -128,3 +128,40 @@ CREATE INDEX IF NOT EXISTS idx_tomtom_incident_snapshot_ts
 
 CREATE INDEX IF NOT EXISTS idx_tomtom_incident_service_date
     ON public.tomtom_traffic_incident (service_date);
+
+CREATE TABLE IF NOT EXISTS public.tomtom_move_corridor_stats (
+    corridor_id                 text NOT NULL,
+    snapshot_ts                 timestamptz NOT NULL,
+    event_time                  timestamptz,
+    service_date                date,
+    hour_local                  integer,
+    dow_local                   integer,
+    corridor_name               text,
+    route_hint                  text,
+    query_lat                   double precision,
+    query_lon                   double precision,
+    frc                         text,
+    current_speed_kmh           double precision,
+    free_flow_speed_kmh         double precision,
+    speed_ratio                 double precision,
+    current_travel_time_sec     integer,
+    free_flow_travel_time_sec   integer,
+    delay_sec                   integer,
+    confidence                  double precision,
+    road_closure                boolean,
+    geometry                    text,
+    source_file                 text,
+    move_job_id                 text,
+    move_source_type            text,
+    sample_size                 integer,
+    map_version                 text,
+    period_start_date           date,
+    period_end_date             date,
+    PRIMARY KEY (corridor_id, snapshot_ts)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tomtom_move_snapshot_ts
+    ON public.tomtom_move_corridor_stats (snapshot_ts DESC);
+
+CREATE INDEX IF NOT EXISTS idx_tomtom_move_service_date
+    ON public.tomtom_move_corridor_stats (service_date);

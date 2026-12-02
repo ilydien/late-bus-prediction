@@ -612,6 +612,99 @@ def silver_tomtom_incidents(spark: SparkSession, keys: list[str]) -> None:
     print("silver tomtom_traffic_incident_staging written", flush=True)
 
 
+TOMTOM_MOVE_STATS_SCHEMA = T.StructType(
+    list(TOMTOM_FLOW_SCHEMA.fields)
+    + [
+        T.StructField("move_job_id", T.StringType()),
+        T.StructField("move_source_type", T.StringType()),
+        T.StructField("sample_size", T.IntegerType()),
+        T.StructField("map_version", T.StringType()),
+        T.StructField("period_start_date", T.StringType()),
+        T.StructField("period_end_date", T.StringType()),
+    ]
+)
+
+
+def silver_tomtom_move_stats(spark: SparkSession, keys: list[str]) -> None:
+    paths = [f"s3a://traffic/{k}" for k in keys]
+    df = spark.read.schema(TOMTOM_MOVE_STATS_SCHEMA).json(paths)
+    df = (
+        df.withColumn("snapshot_ts", F.to_timestamp("snapshot_ts"))
+        .withColumn("event_time", F.to_timestamp("event_time"))
+        .withColumn("service_date", F.to_date("service_date"))
+        .withColumn("period_start_date", F.to_date("period_start_date"))
+        .withColumn("period_end_date", F.to_date("period_end_date"))
+        .withColumn(
+            "current_speed_kmh",
+            F.when(
+                (F.col("current_speed_kmh") >= 0) & (F.col("current_speed_kmh") <= 250),
+                F.col("current_speed_kmh"),
+            ),
+        )
+        .withColumn(
+            "free_flow_speed_kmh",
+            F.when(
+                (F.col("free_flow_speed_kmh") > 0) & (F.col("free_flow_speed_kmh") <= 250),
+                F.col("free_flow_speed_kmh"),
+            ),
+        )
+        .withColumn(
+            "speed_ratio",
+            F.coalesce(
+                F.col("speed_ratio"),
+                F.when(
+                    F.col("free_flow_speed_kmh") > 0,
+                    F.col("current_speed_kmh") / F.col("free_flow_speed_kmh"),
+                ),
+            ),
+        )
+        .withColumn(
+            "delay_sec",
+            F.coalesce(
+                F.col("delay_sec"),
+                F.greatest(
+                    F.lit(0),
+                    F.col("current_travel_time_sec") - F.col("free_flow_travel_time_sec"),
+                ),
+            ),
+        )
+        .withColumn("sample_size", F.coalesce(F.col("sample_size"), F.lit(0)))
+        .filter(F.col("corridor_id").isNotNull() & F.col("snapshot_ts").isNotNull())
+        .dropDuplicates(["corridor_id", "snapshot_ts"])
+    )
+    out = df.select(
+        "corridor_id",
+        "snapshot_ts",
+        "event_time",
+        "service_date",
+        "hour_local",
+        "dow_local",
+        "corridor_name",
+        "route_hint",
+        "query_lat",
+        "query_lon",
+        "frc",
+        "current_speed_kmh",
+        "free_flow_speed_kmh",
+        "speed_ratio",
+        "current_travel_time_sec",
+        "free_flow_travel_time_sec",
+        "delay_sec",
+        "confidence",
+        "road_closure",
+        "geometry",
+        "source_file",
+        "move_job_id",
+        "move_source_type",
+        "sample_size",
+        "map_version",
+        "period_start_date",
+        "period_end_date",
+    )
+    write_jdbc(out, "traffic", "public.tomtom_move_corridor_stats_staging")
+    print("silver tomtom_move_corridor_stats_staging written", flush=True)
+
+
 def process_manifest(spark: SparkSession, manifest: dict) -> dict[str, int]:
     """Process one bronze batch manifest using an existing SparkSession."""
     wmata_keys = [x["s3_key"] for x in manifest.get("wmata", []) if x.get("s3_key")]
@@ -619,6 +712,7 @@ def process_manifest(spark: SparkSession, manifest: dict) -> dict[str, int]:
     ddot_keys = [k for k in traffic_keys if k.startswith("ddot/")]
     tomtom_flow_keys = [k for k in traffic_keys if k.startswith("tomtom/flow/")]
     tomtom_incident_keys = [k for k in traffic_keys if k.startswith("tomtom/incidents/")]
+    tomtom_move_keys = [k for k in traffic_keys if k.startswith("tomtom/move_stats/")]
 
     if wmata_keys:
         silver_wmata(spark, wmata_keys)
@@ -629,12 +723,15 @@ def process_manifest(spark: SparkSession, manifest: dict) -> dict[str, int]:
         silver_tomtom_flow(spark, tomtom_flow_keys)
     if tomtom_incident_keys:
         silver_tomtom_incidents(spark, tomtom_incident_keys)
+    if tomtom_move_keys:
+        silver_tomtom_move_stats(spark, tomtom_move_keys)
 
     return {
         "wmata_files": len(wmata_keys),
         "ddot_files": len(ddot_keys),
         "tomtom_flow_files": len(tomtom_flow_keys),
         "tomtom_incident_files": len(tomtom_incident_keys),
+        "tomtom_move_files": len(tomtom_move_keys),
     }
 
 

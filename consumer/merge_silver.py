@@ -37,8 +37,57 @@ TABLES = {
         "ddot_taz",
         "tomtom_flow_segment",
         "tomtom_traffic_incident",
+        "tomtom_move_corridor_stats",
     ],
 }
+
+TOMTOM_MOVE_DDL = """
+CREATE TABLE IF NOT EXISTS public.tomtom_move_corridor_stats (
+    corridor_id                 text NOT NULL,
+    snapshot_ts                 timestamptz NOT NULL,
+    event_time                  timestamptz,
+    service_date                date,
+    hour_local                  integer,
+    dow_local                   integer,
+    corridor_name               text,
+    route_hint                  text,
+    query_lat                   double precision,
+    query_lon                   double precision,
+    frc                         text,
+    current_speed_kmh           double precision,
+    free_flow_speed_kmh         double precision,
+    speed_ratio                 double precision,
+    current_travel_time_sec     integer,
+    free_flow_travel_time_sec   integer,
+    delay_sec                   integer,
+    confidence                  double precision,
+    road_closure                boolean,
+    geometry                    text,
+    source_file                 text,
+    move_job_id                 text,
+    move_source_type            text,
+    sample_size                 integer,
+    map_version                 text,
+    period_start_date           date,
+    period_end_date             date,
+    PRIMARY KEY (corridor_id, snapshot_ts)
+);
+CREATE INDEX IF NOT EXISTS idx_tomtom_move_snapshot_ts
+    ON public.tomtom_move_corridor_stats (snapshot_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_tomtom_move_service_date
+    ON public.tomtom_move_corridor_stats (service_date);
+CREATE TABLE IF NOT EXISTS public.tomtom_move_corridor_stats_staging (
+    LIKE public.tomtom_move_corridor_stats INCLUDING DEFAULTS
+);
+"""
+
+
+def ensure_traffic_move_tables(cur) -> None:
+    """Idempotently ensure TomTom MOVE Silver & staging tables exist on existing clusters."""
+    if not table_exists(cur, "tomtom_move_corridor_stats") or not table_exists(
+        cur, "tomtom_move_corridor_stats_staging"
+    ):
+        cur.execute(TOMTOM_MOVE_DDL)
 
 
 def table_exists(cur, table: str) -> bool:
@@ -92,6 +141,8 @@ def primary_key(cur, table: str) -> list[str]:
 
 
 def truncate_staging(cur, database: str) -> int:
+    if database == "traffic":
+        ensure_traffic_move_tables(cur)
     count = 0
     for table in TABLES[database]:
         staging = f"{table}_staging"

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import csv
+import io
 import json
 import logging
 import math
@@ -14,7 +16,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
-for _cand in (*(str(p) for p in Path(__file__).resolve().parents), "/opt/platform", "/app"):
+for _cand in (str(Path(__file__).resolve().parent), *(str(p) for p in Path(__file__).resolve().parents), "/opt/platform", "/app"):
     if _cand not in sys.path:
         sys.path.insert(0, _cand)
 
@@ -24,13 +26,29 @@ except ImportError:  # pragma: no cover
     run_context = None  # type: ignore[assignment]
     setup_json_logging = None  # type: ignore[assignment]
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from psycopg2 import connect
 from psycopg2.extras import RealDictCursor
 from pydantic import BaseModel
+
+import auth as auth_mod
+from auth import (
+    SESSION_TTL_SECONDS,
+    authenticate_user,
+    clear_session_cookie,
+    client_ip_of,
+    create_session_token,
+    get_audit_log,
+    get_optional_user,
+    list_public_users,
+    record_audit,
+    require_admin,
+    require_user,
+    set_session_cookie,
+)
 
 try:
     import nats
@@ -191,10 +209,18 @@ class DataResponse(BaseModel):
     freshness: Freshness
 
 
+class LoginRequest(BaseModel):
+    identifier: str | None = None
+    email: str | None = None
+    username: str | None = None
+    password: str
+    remember: bool = True
+
+
 app = FastAPI(
     title="WMATA Serving API",
-    version="1.0.0",
-    description="Read-only serving API over the WMATA gold marts with real-time NATS SSE push.",
+    version="1.1.0",
+    description="Role-secured serving API over the WMATA gold marts with real-time NATS SSE push.",
     lifespan=lifespan,
 )
 
@@ -247,7 +273,8 @@ async def json_request_logging(request: Request, call_next):
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_methods=["GET"],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
 if STATIC_DIR.exists():
@@ -408,8 +435,49 @@ def health(conn=Depends(get_conn)):
     return {"status": "ok"}
 
 
+@app.post("/v1/auth/login")
+def auth_login(payload: LoginRequest, request: Request, response: Response):
+    ident = (payload.identifier or payload.email or payload.username or "").strip()
+    if not ident or not payload.password:
+        raise HTTPException(status_code=400, detail="Email/username and password are required.")
+    ip = client_ip_of(request)
+    account = authenticate_user(ident, payload.password, ip=ip)
+    if account is None:
+        raise HTTPException(status_code=401, detail="Invalid credentials. Check your email and password.")
+    ttl = SESSION_TTL_SECONDS if payload.remember else 3600
+    token = create_session_token(account, ttl_seconds=ttl)
+    set_session_cookie(response, token, max_age=ttl)
+    return {
+        "authenticated": True,
+        "user": account.to_public_dict(),
+        "token": token,
+        "expires_in": ttl,
+    }
+
+
+@app.post("/v1/auth/logout")
+def auth_logout(request: Request, response: Response):
+    user = get_optional_user(request)
+    if user is not None:
+        record_audit(
+            "logout",
+            str(user.get("email") or "unknown"),
+            str(user.get("role") or "user"),
+            client_ip_of(request),
+            "User signed out",
+        )
+    clear_session_cookie(response)
+    return {"authenticated": False, "user": None}
+
+
+@app.get("/v1/auth/me")
+def auth_me(request: Request):
+    user = get_optional_user(request)
+    return {"authenticated": user is not None, "user": user}
+
+
 @app.get("/v1/freshness", response_model=Freshness)
-def freshness(conn=Depends(get_conn)):
+def freshness(conn=Depends(get_conn), _user=Depends(require_user)):
     return _freshness(conn)
 
 
@@ -419,6 +487,7 @@ def routes_delay(
     end_date: date,
     route_id: str | None = None,
     conn=Depends(get_conn),
+    _user=Depends(require_user),
 ):
     _validate_range(start_date, end_date)
     sql = """
@@ -441,6 +510,7 @@ def reliability_daily(
     end_date: date,
     route_id: str | None = None,
     conn=Depends(get_conn),
+    _user=Depends(require_user),
 ):
     _validate_range(start_date, end_date)
     sql = """
@@ -463,6 +533,7 @@ def routes_hourly(
     end_date: date,
     route_id: str | None = None,
     conn=Depends(get_conn),
+    _user=Depends(require_user),
 ):
     _validate_range(start_date, end_date)
     sql = """
@@ -484,6 +555,7 @@ def latest_predictions(
     route_id: str | None = None,
     limit: int = Query(50, ge=1, le=500),
     conn=Depends(get_conn),
+    _user=Depends(require_user),
 ):
     sql = """
         SELECT p.input_record_id, p.model_version, p.predicted_at, p.trip_key, p.snapshot_ts,
@@ -508,6 +580,7 @@ def model_performance(
     start_date: date | None = None,
     end_date: date | None = None,
     conn=Depends(get_conn),
+    _user=Depends(require_user),
 ):
     if start_date and end_date:
         _validate_range(start_date, end_date)
@@ -554,6 +627,7 @@ def _try_silver_traffic_query(sql: str, params=()) -> list[dict[str, Any]]:
 
 
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)
+@app.get("/login", response_class=HTMLResponse, include_in_schema=False)
 @app.get("/dashboard", response_class=HTMLResponse, include_in_schema=False)
 @app.get("/live-map", response_class=HTMLResponse, include_in_schema=False)
 @app.get("/root-cause", response_class=HTMLResponse, include_in_schema=False)
@@ -575,7 +649,7 @@ def bus_logo():
 
 
 @app.get("/v1/routes/list")
-def routes_list(conn=Depends(get_conn)):
+def routes_list(conn=Depends(get_conn), _user=Depends(require_user)):
     sql = """
         SELECT DISTINCT route_id
         FROM public.serving_route_daily
@@ -586,7 +660,7 @@ def routes_list(conn=Depends(get_conn)):
     return {"routes": [r.get("route_id") for r in rows if r.get("route_id")]}
 
 
-def _fetch_latest_corridors(limit: int = 50) -> list[dict[str, Any]]:
+def _fetch_latest_realtime_corridors(limit: int = 50) -> list[dict[str, Any]]:
     sql = """
         SELECT DISTINCT ON (corridor_id)
                corridor_id, snapshot_ts, event_time, service_date,
@@ -600,6 +674,122 @@ def _fetch_latest_corridors(limit: int = 50) -> list[dict[str, Any]]:
         LIMIT %s
     """
     return _try_silver_traffic_query(sql, (limit,))
+
+
+def _fetch_latest_move_corridors(limit: int = 50) -> list[dict[str, Any]]:
+    sql = """
+        SELECT DISTINCT ON (corridor_id)
+               corridor_id, snapshot_ts, event_time, service_date,
+               hour_local, dow_local, corridor_name, route_hint,
+               query_lat, query_lon, frc, current_speed_kmh,
+               free_flow_speed_kmh, speed_ratio, current_travel_time_sec,
+               free_flow_travel_time_sec, delay_sec, confidence,
+               road_closure, geometry, move_job_id, move_source_type,
+               sample_size, map_version, period_start_date, period_end_date
+        FROM public.tomtom_move_corridor_stats
+        ORDER BY corridor_id, snapshot_ts DESC
+        LIMIT %s
+    """
+    return _try_silver_traffic_query(sql, (limit,))
+
+
+def _merge_realtime_and_move_corridors(
+    realtime_rows: list[dict[str, Any]],
+    move_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Combine live TomTom Real-Time flow with historical TomTom MOVE stats per corridor."""
+    move_by_id = {
+        str(r.get("corridor_id")): r
+        for r in move_rows
+        if r.get("corridor_id") is not None
+    }
+    merged: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for rt in realtime_rows:
+        cid = str(rt.get("corridor_id") or "")
+        seen_ids.add(cid)
+        item = dict(rt)
+        mv = move_by_id.get(cid)
+        if mv:
+            live_spd = item.get("current_speed_kmh")
+            move_spd = mv.get("current_speed_kmh")
+            delta_kmh = None
+            delta_pct = None
+            if live_spd is not None and move_spd is not None:
+                try:
+                    lf = float(live_spd)
+                    mf = float(move_spd)
+                    delta_kmh = round(lf - mf, 2)
+                    if mf > 0:
+                        delta_pct = round(((lf - mf) / mf) * 100.0, 1)
+                except (TypeError, ValueError):
+                    pass
+            item.update(
+                {
+                    "data_source": "realtime+move",
+                    "move_avg_speed_kmh": move_spd,
+                    "move_free_flow_speed_kmh": mv.get("free_flow_speed_kmh"),
+                    "move_speed_ratio": mv.get("speed_ratio"),
+                    "move_delay_sec": mv.get("delay_sec"),
+                    "move_sample_size": mv.get("sample_size"),
+                    "move_job_id": mv.get("move_job_id"),
+                    "move_source_type": mv.get("move_source_type"),
+                    "move_map_version": mv.get("map_version"),
+                    "move_snapshot_ts": mv.get("snapshot_ts"),
+                    "speed_vs_move_delta_kmh": delta_kmh,
+                    "speed_vs_move_delta_pct": delta_pct,
+                }
+            )
+        else:
+            item.update(
+                {
+                    "data_source": "realtime",
+                    "move_avg_speed_kmh": None,
+                    "move_free_flow_speed_kmh": None,
+                    "move_speed_ratio": None,
+                    "move_delay_sec": None,
+                    "move_sample_size": None,
+                    "move_job_id": None,
+                    "move_source_type": None,
+                    "move_map_version": None,
+                    "move_snapshot_ts": None,
+                    "speed_vs_move_delta_kmh": None,
+                    "speed_vs_move_delta_pct": None,
+                }
+            )
+        merged.append(item)
+
+    for mv in move_rows:
+        cid = str(mv.get("corridor_id") or "")
+        if not cid or cid in seen_ids:
+            continue
+        item = dict(mv)
+        item.update(
+            {
+                "data_source": "move",
+                "move_avg_speed_kmh": mv.get("current_speed_kmh"),
+                "move_free_flow_speed_kmh": mv.get("free_flow_speed_kmh"),
+                "move_speed_ratio": mv.get("speed_ratio"),
+                "move_delay_sec": mv.get("delay_sec"),
+                "move_sample_size": mv.get("sample_size"),
+                "move_job_id": mv.get("move_job_id"),
+                "move_source_type": mv.get("move_source_type"),
+                "move_map_version": mv.get("map_version"),
+                "move_snapshot_ts": mv.get("snapshot_ts"),
+                "speed_vs_move_delta_kmh": 0.0,
+                "speed_vs_move_delta_pct": 0.0,
+            }
+        )
+        merged.append(item)
+
+    return merged
+
+
+def _fetch_latest_corridors(limit: int = 50) -> list[dict[str, Any]]:
+    realtime_rows = _fetch_latest_realtime_corridors(limit=limit)
+    move_rows = _fetch_latest_move_corridors(limit=limit)
+    return _merge_realtime_and_move_corridors(realtime_rows, move_rows)[:limit]
 
 
 def _fetch_latest_incidents(limit: int = 200) -> list[dict[str, Any]]:
@@ -770,16 +960,42 @@ def _enrich_buses_with_traffic(
 
 
 @app.get("/v1/traffic/corridors")
-def traffic_corridors(limit: int = Query(50, ge=1, le=200)):
-    rows = _fetch_latest_corridors(limit=limit)
+def traffic_corridors(limit: int = Query(50, ge=1, le=200), _user=Depends(require_user)):
+    realtime_rows = _fetch_latest_realtime_corridors(limit=limit)
+    move_rows = _fetch_latest_move_corridors(limit=limit)
+    rows = _merge_realtime_and_move_corridors(realtime_rows, move_rows)[:limit]
+    if realtime_rows and move_rows:
+        source = "silver.traffic.tomtom_flow_segment+tomtom_move_corridor_stats"
+    elif realtime_rows:
+        source = "silver.traffic.tomtom_flow_segment"
+    elif move_rows:
+        source = "silver.traffic.tomtom_move_corridor_stats"
+    else:
+        source = "corridor_reference"
     return {
-        "source": "silver.traffic.tomtom_flow_segment" if rows else "corridor_reference",
+        "source": source,
+        "sources_active": {
+            "realtime": bool(realtime_rows),
+            "move": bool(move_rows),
+        },
+        "realtime_count": len(realtime_rows),
+        "move_count": len(move_rows),
         "data": rows if rows else DEFAULT_DC_CORRIDORS,
     }
 
 
+@app.get("/v1/traffic/move-stats")
+def traffic_move_stats(limit: int = Query(50, ge=1, le=200), _user=Depends(require_user)):
+    rows = _fetch_latest_move_corridors(limit=limit)
+    return {
+        "source": "silver.traffic.tomtom_move_corridor_stats",
+        "count": len(rows),
+        "data": rows,
+    }
+
+
 @app.get("/v1/traffic/incidents")
-def traffic_incidents(limit: int = Query(100, ge=1, le=500)):
+def traffic_incidents(limit: int = Query(100, ge=1, le=500), _user=Depends(require_user)):
     rows = _fetch_latest_incidents(limit=limit)
     return {"source": "silver.traffic.tomtom_traffic_incident", "data": rows}
 
@@ -789,6 +1005,7 @@ def live_buses(
     route_id: str | None = None,
     limit: int = Query(300, ge=1, le=1000),
     conn=Depends(get_conn),
+    _user=Depends(require_user),
 ):
     """Return latest live WMATA bus positions enriched with GPS speed, TomTom proximity, ML predictions & cause."""
     buses = _fetch_live_buses_with_gps_speed(route_id=route_id, limit=limit)
@@ -839,6 +1056,7 @@ def analytics_root_cause(
     end_date: date,
     route_id: str | None = None,
     conn=Depends(get_conn),
+    _user=Depends(require_user),
 ):
     """Diagnose WHY buses are late by joining Gold features/marts with Silver GPS & TomTom proximity."""
     _validate_range(start_date, end_date)
@@ -1328,31 +1546,33 @@ def _fetch_jetstream_telemetry() -> dict[str, Any]:
 
 
 @app.get("/v1/stream/status")
-def stream_status(conn=Depends(get_conn)):
+def stream_status(conn=Depends(get_conn), user=Depends(require_user)):
     fresh = _freshness(conn)
     now_utc = datetime.now(timezone.utc)
+    is_admin = bool(user.get("is_admin"))
     runs: list[dict[str, Any]] = []
-    try:
-        runs = _fetch(
-            conn,
-            """
-            SELECT run_id, job_name, layer, status, started_at, finished_at, row_counts, error
-            FROM public.pipeline_runs
-            ORDER BY started_at DESC
-            LIMIT 30
-            """,
-        )
-        for r in runs:
-            st_dt = _parse_iso_dt(r.get("started_at"))
-            fn_dt = _parse_iso_dt(r.get("finished_at"))
-            if st_dt and fn_dt:
-                r["duration_sec"] = round(max(0.0, (fn_dt - st_dt).total_seconds()), 1)
-            else:
-                r["duration_sec"] = None
-    except Exception:  # noqa: BLE001
-        with contextlib.suppress(Exception):
-            conn.rollback()
-        runs = []
+    if is_admin:
+        try:
+            runs = _fetch(
+                conn,
+                """
+                SELECT run_id, job_name, layer, status, started_at, finished_at, row_counts, error
+                FROM public.pipeline_runs
+                ORDER BY started_at DESC
+                LIMIT 30
+                """,
+            )
+            for r in runs:
+                st_dt = _parse_iso_dt(r.get("started_at"))
+                fn_dt = _parse_iso_dt(r.get("finished_at"))
+                if st_dt and fn_dt:
+                    r["duration_sec"] = round(max(0.0, (fn_dt - st_dt).total_seconds()), 1)
+                else:
+                    r["duration_sec"] = None
+        except Exception:  # noqa: BLE001
+            with contextlib.suppress(Exception):
+                conn.rollback()
+            runs = []
 
     counts: dict[str, int] = {}
     try:
@@ -1399,9 +1619,25 @@ def stream_status(conn=Depends(get_conn)):
         if row0.get("tomtom_max_ts") is not None:
             tomtom_max_ts = str(row0["tomtom_max_ts"])
 
+    s_move = _try_silver_traffic_query(
+        """
+        SELECT
+          count(*) AS silver_tomtom_move_stats,
+          max(snapshot_ts) AS tomtom_move_max_ts
+        FROM public.tomtom_move_corridor_stats
+        """,
+    )
+    tomtom_move_max_ts = None
+    if s_move:
+        m0 = s_move[0]
+        counts["silver_tomtom_move_stats"] = int(m0.get("silver_tomtom_move_stats") or 0)
+        if m0.get("tomtom_move_max_ts") is not None:
+            tomtom_move_max_ts = str(m0["tomtom_move_max_ts"])
+
     snap_dt = _parse_iso_dt(fresh.get("max_snapshot_ts"))
     pred_dt = _parse_iso_dt(fresh.get("max_predicted_at"))
     tomtom_dt = _parse_iso_dt(tomtom_max_ts)
+    tomtom_move_dt = _parse_iso_dt(tomtom_move_max_ts)
     js_tel = _fetch_jetstream_telemetry()
 
     telemetry = {
@@ -1409,6 +1645,8 @@ def stream_status(conn=Depends(get_conn)):
         "prediction_age_sec": int(max(0.0, (now_utc - pred_dt).total_seconds())) if pred_dt else None,
         "tomtom_age_sec": int(max(0.0, (now_utc - tomtom_dt).total_seconds())) if tomtom_dt else None,
         "tomtom_max_ts": tomtom_max_ts,
+        "tomtom_move_age_sec": int(max(0.0, (now_utc - tomtom_move_dt).total_seconds())) if tomtom_move_dt else None,
+        "tomtom_move_max_ts": tomtom_move_max_ts,
         "sse_subscribers": len(_SSE_SUBSCRIBERS),
         "jetstream": js_tel,
         "server_time_utc": now_utc.isoformat(),
@@ -1535,7 +1773,7 @@ def _query_vl_logs(
 
 
 @app.get("/v1/ops/overview")
-def ops_overview(conn=Depends(get_conn)):
+def ops_overview(conn=Depends(get_conn), _admin=Depends(require_admin)):
     """Unified observability, pipeline performance, replication, and data quality summary."""
     now_utc = datetime.now(timezone.utc)
 
@@ -2191,6 +2429,7 @@ def ops_logs(
     log_format: str = "",
     q: str = "",
     limit: int = Query(80, ge=1, le=300),
+    _admin=Depends(require_admin),
 ):
     """Query structured logs from VictoriaLogs filtered by service, level, run_id, or text."""
     return _query_vl_logs(
@@ -2203,8 +2442,93 @@ def ops_logs(
     )
 
 
+@app.get("/v1/admin/users")
+def admin_users(_admin=Depends(require_admin)):
+    """Return configured platform accounts and RBAC permission scopes (Admin only)."""
+    return {"users": list_public_users()}
+
+
+@app.get("/v1/admin/audit")
+def admin_audit(limit: int = Query(40, ge=1, le=200), _admin=Depends(require_admin)):
+    """Return recent authentication & RBAC security audit log entries (Admin only)."""
+    entries = get_audit_log(limit=limit)
+    return {"count": len(entries), "entries": entries}
+
+
+@app.get("/v1/admin/dlq")
+def admin_dlq(_admin=Depends(require_admin)):
+    """Inspect JetStream DLQ and real-time event stream status (Admin only)."""
+    js = _fetch_jetstream_telemetry()
+    streams = js.get("streams") or {}
+    return {
+        "dlq_stream": "wmata-dlq",
+        "dlq_messages": int(js.get("dlq_messages") or 0),
+        "realtime_events_messages": int(streams.get("realtime-events") or 0),
+        "total_pending": int(js.get("total_pending") or 0),
+        "consumer_pending": js.get("consumer_pending") or {},
+        "streams": streams,
+        "replay_cli": "python3 tools/replay_dlq.py --list",
+    }
+
+
+@app.get("/v1/admin/export/predictions")
+def admin_export_predictions(
+    request: Request,
+    route_id: str | None = None,
+    limit: int = Query(500, ge=1, le=2000),
+    conn=Depends(get_conn),
+    admin=Depends(require_admin),
+):
+    """Export latest +15m ML predictions and reconciled ground truth as CSV (Admin only)."""
+    sql = """
+        SELECT p.route_id, p.trip_key, p.snapshot_ts, p.predicted_at,
+               p.predicted_delay_min, p.actual_delay_min, p.abs_error,
+               p.predicted_late, p.actual_late, p.model_version
+        FROM public.serving_latest_predictions p
+    """
+    params: list[Any] = []
+    if route_id:
+        sql += " WHERE p.route_id = %s"
+        params.append(route_id)
+    sql += " ORDER BY p.predicted_at DESC LIMIT %s"
+    params.append(limit)
+    rows = _fetch(conn, sql, params)
+
+    buf = io.StringIO()
+    cols = [
+        "route_id",
+        "trip_key",
+        "snapshot_ts",
+        "predicted_at",
+        "predicted_delay_min",
+        "actual_delay_min",
+        "abs_error",
+        "predicted_late",
+        "actual_late",
+        "model_version",
+    ]
+    writer = csv.DictWriter(buf, fieldnames=cols)
+    writer.writeheader()
+    for r in rows:
+        writer.writerow({c: r.get(c) for c in cols})
+
+    record_audit(
+        "admin_export",
+        str(admin.get("email") or "admin"),
+        "admin",
+        client_ip_of(request),
+        f"Exported {len(rows)} predictions CSV" + (f" (route={route_id})" if route_id else ""),
+    )
+    filename = f"metropulse_predictions_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.csv"
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @app.get("/v1/stream/events")
-async def stream_events(request: Request, oneshot: bool = False):
+async def stream_events(request: Request, oneshot: bool = False, _user=Depends(require_user)):
     """Server-Sent Events (SSE) stream pushing real-time NATS pipeline updates."""
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
     _SSE_SUBSCRIBERS.add(queue)

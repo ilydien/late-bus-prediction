@@ -103,7 +103,13 @@ def fake_conn():
 class ServingApiTest(unittest.TestCase):
     def setUp(self):
         main.app.dependency_overrides[main.get_conn] = fake_conn
+        main.auth_mod._FAILED_ATTEMPTS.clear()
         self.client = TestClient(main.app)
+        login_resp = self.client.post(
+            "/v1/auth/login",
+            json={"identifier": "admin@metropulse.dc", "password": "Admin@Metro2026!"},
+        )
+        self.assertEqual(login_resp.status_code, 200)
 
     def tearDown(self):
         main.app.dependency_overrides.clear()
@@ -376,6 +382,191 @@ class ServingApiTest(unittest.TestCase):
             self.assertIn(key, body)
         self.assertEqual(len(body["delay_distribution"]), 5)
         self.assertEqual(len(body["progress_curve"]), 5)
+
+    def test_unauthenticated_blocked_on_api_but_health_and_login_open(self):
+        anon = TestClient(main.app)
+        self.assertEqual(anon.get("/health").status_code, 200)
+        login_page = anon.get("/login")
+        self.assertEqual(login_page.status_code, 200)
+        for marker in (
+            "auth-gate",
+            "login-form",
+            "demo-fill-admin",
+            "demo-fill-analyst",
+            "pipeline-locked-view",
+            "admin-governance-panel",
+        ):
+            self.assertIn(marker, login_page.text)
+
+        me = anon.get("/v1/auth/me")
+        self.assertEqual(me.status_code, 200)
+        self.assertFalse(me.json()["authenticated"])
+        self.assertIsNone(me.json()["user"])
+
+        for protected in (
+            "/v1/routes/list",
+            "/v1/freshness",
+            "/v1/traffic/corridors",
+            "/v1/stream/status",
+            "/v1/ops/overview",
+            "/v1/ops/logs",
+            "/v1/admin/users",
+            "/v1/admin/audit",
+        ):
+            self.assertEqual(anon.get(protected).status_code, 401, f"expected 401 for {protected}")
+
+    def test_invalid_login_rejected(self):
+        anon = TestClient(main.app)
+        bad = anon.post(
+            "/v1/auth/login",
+            json={"identifier": "admin@metropulse.dc", "password": "WrongPassword123!"},
+        )
+        self.assertEqual(bad.status_code, 401)
+        self.assertIn("Invalid credentials", bad.json()["detail"])
+
+    def test_non_admin_rbac_allows_transit_blocks_ops_and_admin(self):
+        analyst = TestClient(main.app)
+        resp = analyst.post(
+            "/v1/auth/login",
+            json={"identifier": "analyst@metropulse.dc", "password": "Analyst@Metro2026!"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        payload = resp.json()
+        self.assertTrue(payload["authenticated"])
+        self.assertEqual(payload["user"]["role"], "user")
+        self.assertFalse(payload["user"]["is_admin"])
+
+        me = analyst.get("/v1/auth/me").json()
+        self.assertTrue(me["authenticated"])
+        self.assertEqual(me["user"]["username"], "analyst")
+
+        # Allowed transit & streaming routes
+        self.assertEqual(analyst.get("/v1/routes/list").status_code, 200)
+        self.assertEqual(analyst.get("/v1/traffic/corridors").status_code, 200)
+        self.assertEqual(analyst.get("/v1/stream/events?oneshot=true").status_code, 200)
+        st = analyst.get("/v1/stream/status")
+        self.assertEqual(st.status_code, 200)
+        self.assertEqual(st.json()["pipeline_runs"], [])
+
+        # Blocked ops & admin routes (403 Forbidden)
+        for admin_path in (
+            "/v1/ops/overview",
+            "/v1/ops/logs",
+            "/v1/admin/users",
+            "/v1/admin/audit",
+            "/v1/admin/dlq",
+            "/v1/admin/export/predictions",
+        ):
+            res = analyst.get(admin_path)
+            self.assertEqual(res.status_code, 403, f"expected 403 for non-admin on {admin_path}")
+
+    def test_admin_governance_endpoints_bearer_and_logout(self):
+        users_resp = self.client.get("/v1/admin/users")
+        self.assertEqual(users_resp.status_code, 200)
+        users = users_resp.json()["users"]
+        self.assertEqual(len(users), 2)
+        for u in users:
+            self.assertNotIn("password_hash", u)
+            self.assertNotIn("password", u)
+
+        dlq_resp = self.client.get("/v1/admin/dlq")
+        self.assertEqual(dlq_resp.status_code, 200)
+        self.assertEqual(dlq_resp.json()["dlq_stream"], "wmata-dlq")
+
+        csv_resp = self.client.get("/v1/admin/export/predictions?limit=10")
+        self.assertEqual(csv_resp.status_code, 200)
+        self.assertIn("text/csv", csv_resp.headers.get("content-type", ""))
+        self.assertIn("route_id,trip_key", csv_resp.text)
+
+        audit_resp = self.client.get("/v1/admin/audit?limit=20")
+        self.assertEqual(audit_resp.status_code, 200)
+        events = [e["event"] for e in audit_resp.json()["entries"]]
+        self.assertIn("login_success", events)
+        self.assertIn("admin_export", events)
+
+        # Bearer token works on a cookie-less client
+        token = self.client.post(
+            "/v1/auth/login",
+            json={"identifier": "admin", "password": "Admin@Metro2026!"},
+        ).json()["token"]
+        bearer_client = TestClient(main.app)
+        self.assertEqual(
+            bearer_client.get("/v1/admin/users", headers={"Authorization": f"Bearer {token}"}).status_code,
+            200,
+        )
+
+        # Logout invalidates cookie session
+        out = self.client.post("/v1/auth/logout")
+        self.assertEqual(out.status_code, 200)
+        self.assertFalse(out.json()["authenticated"])
+        self.assertEqual(self.client.get("/v1/admin/users").status_code, 401)
+
+    def test_traffic_corridors_realtime_plus_move_comparison_and_move_only(self):
+        rt_sample = [
+            {
+                "corridor_id": "dc_16th_st_nw",
+                "snapshot_ts": "2026-11-27T01:00:00+00:00",
+                "corridor_name": "16th St NW & U St NW",
+                "query_lat": 38.9169,
+                "query_lon": -77.0365,
+                "current_speed_kmh": 20.0,
+                "free_flow_speed_kmh": 40.0,
+                "speed_ratio": 0.5,
+                "delay_sec": 95,
+            }
+        ]
+        mv_sample = [
+            {
+                "corridor_id": "dc_16th_st_nw",
+                "snapshot_ts": "2026-11-27T00:30:00+00:00",
+                "corridor_name": "16th St NW & U St NW",
+                "query_lat": 38.9169,
+                "query_lon": -77.0365,
+                "current_speed_kmh": 25.0,
+                "free_flow_speed_kmh": 42.0,
+                "speed_ratio": 0.595,
+                "delay_sec": 65,
+                "move_job_id": "7777",
+                "move_source_type": "route_analysis",
+                "sample_size": 550,
+                "map_version": "2026.09",
+            }
+        ]
+
+        # Both Real-Time + MOVE active: returns live row enriched with MOVE delta
+        with (
+            patch.object(main, "_fetch_latest_realtime_corridors", return_value=rt_sample),
+            patch.object(main, "_fetch_latest_move_corridors", return_value=mv_sample),
+        ):
+            resp = self.client.get("/v1/traffic/corridors")
+            self.assertEqual(resp.status_code, 200)
+            body = resp.json()
+            self.assertEqual(body["source"], "silver.traffic.tomtom_flow_segment+tomtom_move_corridor_stats")
+            self.assertEqual(body["sources_active"], {"realtime": True, "move": True})
+            self.assertEqual(body["realtime_count"], 1)
+            self.assertEqual(body["move_count"], 1)
+            row = body["data"][0]
+            self.assertEqual(row["data_source"], "realtime+move")
+            self.assertEqual(row["move_avg_speed_kmh"], 25.0)
+            self.assertEqual(row["speed_vs_move_delta_kmh"], -5.0)
+            self.assertEqual(row["speed_vs_move_delta_pct"], -20.0)
+
+            mv_resp = self.client.get("/v1/traffic/move-stats")
+            self.assertEqual(mv_resp.status_code, 200)
+            self.assertEqual(mv_resp.json()["count"], 1)
+            self.assertEqual(mv_resp.json()["data"][0]["move_job_id"], "7777")
+
+        # MOVE-only fallback: seamlessly populates corridor data when realtime is empty
+        with (
+            patch.object(main, "_fetch_latest_realtime_corridors", return_value=[]),
+            patch.object(main, "_fetch_latest_move_corridors", return_value=mv_sample),
+        ):
+            resp2 = self.client.get("/v1/traffic/corridors")
+            self.assertEqual(resp2.status_code, 200)
+            body2 = resp2.json()
+            self.assertEqual(body2["source"], "silver.traffic.tomtom_move_corridor_stats")
+            self.assertEqual(body2["sources_active"], {"realtime": False, "move": True})
+            self.assertEqual(body2["data"][0]["data_source"], "move")
 
 
 if __name__ == "__main__":

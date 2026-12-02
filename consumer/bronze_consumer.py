@@ -176,7 +176,7 @@ def wanted(bucket: str, key: str) -> bool:
         if (
             key.startswith(TOMTOM_PREFIX)
             and key.endswith(".jsonl.gz")
-            and ("/flow/" in key or "/incidents/" in key)
+            and ("/flow/" in key or "/incidents/" in key or "/move_stats/" in key)
         ):
             return True
         return False
@@ -261,6 +261,9 @@ def is_live_stream_event(bucket: str, key: str, event: dict) -> bool:
         # Historical 2020 archive files bypass live event-time watermark rejection
         return not key.startswith("bronze_2020/")
     if bucket == "traffic":
+        # Historical TomTom MOVE Traffic Stats reports bypass live watermark rejection
+        if "/move_stats/" in key:
+            return False
         return key.startswith(TOMTOM_PREFIX)
     return False
 
