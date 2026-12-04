@@ -27,3 +27,8 @@ dbt/logs/
 dbt/.user.yml
 
 reference/
+
+# Quality gate: keep canonical latest reports, ignore per-run JSON
+quality/reports/*.json
+!quality/reports/latest.json
+!quality/reports/gx_latest.json

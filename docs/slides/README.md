@@ -11,6 +11,10 @@ dan kartu bertint).
 | `deck_progress.pdf` | versi siap presentasi / cetak |
 | `assets/*.jpg` | tangkapan layar dashboard, MLflow, HAProxy |
 
+> **Ukuran repo:** total `docs/slides/` ± 1,2 MB (gambar + PPTX + PDF),
+> sehingga disimpan langsung di Git tanpa Git LFS. Regenerasi aset mengikuti
+> langkah di bawah.
+
 ## Cara membangun ulang
 
 ```bash
@@ -44,7 +48,7 @@ dipoles dengan aset/tema yang sudah dipakai template lama.
 | 3 | Enam blok pekerjaan minggu ini |
 | 4 | Bukti runtime (dashboard + angka Gold/MLflow) |
 | 5 | Alerting: 10 rule + placeholder Telegram |
-| 6 | Keamanan: access matrix + hasil uji 401/403 |
+| 6 | Keamanan: sesi + API key, lockout, fail-closed, hasil uji 401/403/429 |
 | 7 | Recovery drill + benchmark |
 | 8 | Kendala terbuka + rencana berikutnya |
 

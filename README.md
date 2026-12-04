@@ -2,7 +2,7 @@
 
 A medallion-architecture data platform for **WMATA** (Washington Metropolitan Area Transit Authority) transit and traffic data, predicting **bus lateness at the route's final stop** in near real time. Bronze objects live in **SeaweedFS** (S3), silver and gold tables live in two-node **PostgreSQL + Spock** multi-master clusters, and changes are streamed into **NATS JetStream** through **Debezium** and SeaweedFS filer webhooks. Every database client reaches the silver and gold clusters through **HAProxy**. Predictions are served by a FastAPI backend and the **MetroPulse DC** dashboard, with metrics/logs/alerts in VictoriaMetrics, VictoriaLogs, and vmalert.
 
-> **Status: end-to-end operational on a local Docker host (32 containers).** Live polling (WMATA + TomTom), NATS → Spark → Silver merge, Gold features, LightGBM training + MLflow registry, stream inference, the MetroPulse DC dashboard (5 pages), 27-service health monitoring, 10 alert rules with Telegram relay, RBAC + audit, row-level quarantine, verified backup/restore, and measured benchmarks are all implemented and exercised. This repository is the submission for **TBP: Advanced Data Platform Engineering** — see [docs/evidence_matrix.md](docs/evidence_matrix.md) for the requirement-by-requirement proof index.
+> **Status: end-to-end operational on a local Docker host (34 containers).** Live polling (WMATA + TomTom), NATS → Spark → Silver merge, Gold features, LightGBM training + MLflow registry, stream inference, the MetroPulse DC dashboard (5 pages), 27-service health monitoring, 10 alert rules with Telegram relay, email/password session login + API-key RBAC with audit, row-level quarantine, verified backup/restore, and measured benchmarks are all implemented and exercised. This repository is the submission for **TBP: Advanced Data Platform Engineering** — see [docs/evidence_matrix.md](docs/evidence_matrix.md) for the requirement-by-requirement proof index.
 
 ---
 
@@ -342,13 +342,24 @@ Trino UI: <http://localhost:8080>. Bronze (SeaweedFS) is **not** exposed as a Tr
 | ML Forecast | `/ml-forecast` | +15 min predictions, MAE/RMSE, calibration scatter |
 | Pipeline Health | `/pipeline` | Tier 1/2/3 service health, replication, job performance, DQ, live logs |
 
-API: 20+ read-only endpoints (see [docs/serving_api.md](docs/serving_api.md)) covering
-routes, reliability, predictions, model performance, live buses, TomTom corridors/incidents,
-stream status/events, ops overview/logs, and an inference payload validator.
+API: 25+ endpoints (see [docs/serving_api.md](docs/serving_api.md)) covering routes,
+reliability, predictions, model performance, live buses, TomTom corridors/incidents,
+coverage, stream status/events, ops overview/logs, auth, and admin governance.
 
-Authentication & RBAC (`F-16`): `API_VIEWER_KEY` / `API_OPERATOR_KEY` / `API_ADMIN_KEY`
-via `X-API-Key`, `Bearer`, or `?api_key=`. Unauthenticated `/v1/*` → `401`;
-insufficient role → `403`; every denial is audited and visible at `/v1/admin/audit`.
+Authentication & RBAC (`F-16`) has two paths that resolve to the same
+`viewer < operator < admin` ladder:
+
+- **Dashboard session** — sign in at `http://localhost:18000/login` with
+  `AUTH_ADMIN_EMAIL` or `AUTH_USER_EMAIL` from `.env` and its password. The session
+  is an HttpOnly, SameSite=lax JWT cookie (12 h, or 1 h without "remember").
+  Admin can open `/pipeline`; the analyst account is a `viewer` and sees the admin gate.
+- **API keys** — `API_VIEWER_KEY` / `API_OPERATOR_KEY` / `API_ADMIN_KEY` via
+  `X-API-Key`, `Bearer`, or `?api_key=` (SSE). The `operator` tier is API-key only.
+
+`serving-api` refuses to start without `AUTH_SECRET_KEY` (≥ 32 chars) and both
+passwords (≥ 12 chars); there is no built-in credential. Login is rate-limited
+(12 failures / 5 min per IP+account, 40 / 5 min per IP → `429`), and every
+`401`/`403`/login event is audited and visible at `/v1/admin/audit`.
 
 ---
 
@@ -439,6 +450,18 @@ The Dagster user-code image also installs `great_expectations`, `xgboost`, `scik
 cp .env.example .env
 ```
 
+Then fill the **required** auth block — compose refuses to start while
+`AUTH_SECRET_KEY` or the two passwords are empty:
+
+```bash
+openssl rand -hex 32   # paste as AUTH_SECRET_KEY
+openssl rand -hex 12   # paste as AUTH_ADMIN_PASSWORD
+openssl rand -hex 12   # paste as AUTH_USER_PASSWORD
+```
+
+Login accepts the email **or** username (`admin` / `analyst`). Passwords are never
+committed; the login page lists accounts but not credentials.
+
 Environment groups:
 
 | Group | Variables |
@@ -448,6 +471,8 @@ Environment groups:
 | Host ports | `POSTGRES_SILVER_READ_HOST_PORT`, `POSTGRES_GOLD_READ_HOST_PORT`, `HAPROXY_STATS_HOST_PORT`, `MLFLOW_HOST_PORT` |
 | Retention | `VM_RETENTION`, `VL_RETENTION` |
 | SeaweedFS | `SEAWEEDFS_S3_ENDPOINT`, `SEAWEEDFS_ACCESS_KEY`, `SEAWEEDFS_SECRET_KEY`, bucket names, per-domain keys |
+| Session login | `AUTH_SECRET_KEY`, `AUTH_ADMIN_EMAIL`, `AUTH_ADMIN_PASSWORD`, `AUTH_USER_EMAIL`, `AUTH_USER_PASSWORD`, `AUTH_SESSION_TTL_SECONDS`, `AUTH_COOKIE_SECURE`, `AUTH_TRUST_PROXY` |
+| API-key RBAC | `API_AUTH_ENABLED`, `API_VIEWER_KEY`, `API_OPERATOR_KEY`, `API_ADMIN_KEY`, `CORS_ALLOW_ORIGINS` |
 | Alerts | `TELEGRAM_BOT_API_KEY`, `TELEGRAM_CHAT_ID` |
 
 `POSTGRES_*_HOST_PORT` and the other `*_HOST_PORT` variables only change the **host** binding; the in-network ports (`5433`-`5436`, `8404`, `5000`) stay the same for every container. Override them in `.env` when another local stack already owns the default ports. With the defaults the host ports match the table in [Service Ports](#service-ports).
@@ -674,10 +699,14 @@ Step 3 requires the AWS CLI (or any S3 client). Deleting the object should also 
 - Sequences are not cluster-safe; `snowflake` is installed only if the image provides it. Prefer explicit IDs over `serial`.
 - `postgres-infra` is a single node with no replication; it is not covered by Spock.
 - `dbt/models/sources.yml` still references `PLACEHOLDER_TABLE`; silver/gold models are not written yet.
-- Debezium runs with `publication.autocreate.mode=all_tables` because there is no `table.include.list` yet. Set `filtered` plus an explicit list before production use.
+- Debezium runs with `publication.autocreate.mode=filtered` and an explicit
+  `table.include.list` in `configs/debezium/{wmata,traffic}.properties`. New
+  replicated tables must be added there (and the connector restarted) or their
+  changes will not reach NATS. The optional `tomtom_move_corridor_stats` table is
+  intentionally **not** listed while MOVE is disabled.
 - `seaweedfs-init` still tolerates per-bucket `weed shell` errors (`|| true`) for idempotency, but now verifies every bucket through the filer and fails if one is missing.
 - The SeaweedFS master UI on `9333` is not published to the host.
-- There is no authentication or TLS on NATS, SeaweedFS, or the databases. This stack is for local development only.
+- The serving API has session + API-key authentication, but NATS, SeaweedFS, and the databases still have no authentication or TLS. This stack is for local development only; production needs TLS and per-service credentials.
 - `monitor`, `inference`, `dashboard-*`, `dlt-*`, and `dbt` run only when invoked explicitly; the `dbt` service is a one-shot task, not a long-running service.
 - Trino has no catalog for bronze; querying SeaweedFS requires an Iceberg/Hive catalog plus a metastore.
 - The Spark image downloads `hadoop-aws`, `analyticsaccelerator-s3`, the AWS SDK bundle and the JDBC driver from Maven Central at build time, so the first `build` needs network access and is large (the AWS SDK bundle alone is ~686 MB).
@@ -689,7 +718,10 @@ Step 3 requires the AWS CLI (or any S3 client). Deleting the object should also 
 - The SeaweedFS bridge runs `nats-py` on a private asyncio loop; `/health` only proves the HTTP server is up, not that NATS is reachable.
 - VictoriaLogs 1.53 is a distroless image (no shell, no `wget`), so its healthcheck invokes the binary with `-version`.
 - `docker compose up -d` also starts the one-shot `dbt` service with no arguments, which exits non-zero after printing usage. Use `docker compose run --rm dbt ...` for real work.
-- HAProxy failover (node 1 down -> node 2) and Debezium slot survival after failover have not been drilled yet.
+- HAProxy failover between Spock nodes has been drilled, including automatic
+  re-resolution when a node is recreated (see `docs/recovery_runbook.md`). The
+  Debezium slot/LSN survival across a failover is still a documented risk, not a
+  guarantee — keep a re-snapshot fallback.
 
 ---
 
@@ -697,7 +729,9 @@ Step 3 requires the AWS CLI (or any S3 client). Deleting the object should also 
 
 | Symptom | Cause / fix |
 |---------|-------------|
-| Dashboard shows **"Tidak dapat memuat data"** | Key belum diisi/kedaluwarsa. Klik **Access Role → Sign In**, tempel `grep ^API_OPERATOR_KEY .env`. Atau buka `http://localhost:18000/?api_key=<key>`. |
+| Login gagal (`401`) atau lupa kredensial | Cek `AUTH_ADMIN_*` / `AUTH_USER_*` di `.env`, lalu `docker compose -f compose.dev.yaml --profile dev up -d --force-recreate serving-api`. Password demo lama tidak berlaku lagi. |
+| Login `429 Too many failed login attempts` | Lockout 12 gagal / 5 menit per IP+akun (40 / menit per IP). Tunggu `Retry-After` (300 s) atau restart `serving-api` (counter disimpan di memori). |
+| Dashboard **"Tidak dapat memuat data"** padahal login berhasil | API key untuk skrip/SSE belum diisi: `grep ^API_ .env`; atau buka `http://localhost:18000/?api_key=<API_OPERATOR_KEY>`. |
 | Dashboard kosong tanpa pesan (0 routes, semua `—`) | Halaman lama dari cache. Hard refresh (`Ctrl+Shift+R`); HTML kini dikirim dengan `Cache-Control: no-cache` dan `app.js?v=N` naik tiap rilis. |
 | Preset **2020** kosong | Data arsip hanya `2020-01-06`. Preset memakai `GET /v1/coverage`; jalankan `python3 tools/backfill_bronze.py --limit N` untuk menambah hari arsip. |
 | Data Quality menampilkan `fail` untuk `ddot_*` | DDOT GeoJSON belum di-ingest; check kini berstatus `skipped`. Ingest ke `s3://traffic/ddot/` untuk mengaktifkan. |
@@ -717,7 +751,7 @@ Step 3 requires the AWS CLI (or any S3 client). Deleting the object should also 
 | Spark worker never registers | It waits for the `spark-master` healthcheck on port `8080`; check the master UI at <http://localhost:8082>. |
 | Spark job cannot read `s3a://` | `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` must be set on `spark-worker` and `spark-submit`, and `fs.s3a.endpoint` must point at `seaweedfs:8333`. |
 | `postgres-infra` restarts with `initdb: could not change permissions` | `storage/` is on NTFS/exFAT/SMB. Point it at a POSIX path (symlink) and recreate the container. |
-| Debezium fails with `No table filters found for filtered publication` | `publication.autocreate.mode=filtered` requires `table.include.list`; use `all_tables` until the silver tables are named. |
+| Debezium fails with `No table filters found for filtered publication` | `publication.autocreate.mode=filtered` requires a non-empty `table.include.list` in the connector properties. Verify the silver table is listed, then restart Debezium. |
 | `nats-init` logs `cannot ask for confirmation without a terminal` | An older `nats stream add` path; this repo creates streams through the JetStream API instead. |
 | Spock subscription stays `down` | Check `SHOW output_plugin_libraries` includes `spock_output` and that `pgedge` can execute functions in schema `spock`; inspect the node log at `$PGDATA/log/postgresql-*.log`. |
 | Spark fails with `ClassNotFoundException: ...analyticsaccelerator...` | Rebuild **all three** Spark images (`spark-master`, `spark-worker`, `spark-submit`) after a `Containerfile` change; compose tags them separately. |

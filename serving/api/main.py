@@ -343,7 +343,7 @@ def _record_audit_event(
     outcome: str,
     reason: str = "",
 ) -> None:
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = client_ip_of(request)
     entry = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "actor_role": actor_role or "anonymous",
@@ -404,6 +404,9 @@ def _resolve_principal(request: Request) -> tuple[str | None, dict[str, Any] | N
     """Resolve authenticated identity from either signed session cookie/JWT or F-16 API key."""
     session_user = get_optional_user(request)
     if session_user is not None:
+        # Sessions issue exactly two RBAC roles: admin and viewer. The middle
+        # "operator" tier (ops/logs read without admin write power) is granted
+        # through API keys only, which keeps the interactive console simple.
         role = "admin" if session_user.get("is_admin") else "viewer"
         enriched = dict(session_user)
         enriched.setdefault("can_ops", role in ("operator", "admin"))
@@ -645,7 +648,19 @@ def auth_login(payload: LoginRequest, request: Request, response: Response):
     if not ident or not payload.password:
         raise HTTPException(status_code=400, detail="Email/username and password are required.")
     ip = client_ip_of(request)
-    account = authenticate_user(ident, payload.password, ip=ip)
+    try:
+        account = authenticate_user(ident, payload.password, ip=ip)
+    except HTTPException as exc:
+        if exc.status_code == 429:
+            _record_audit_event(
+                request=request,
+                actor_role=None,
+                required_role="viewer",
+                status_code=429,
+                outcome="denied",
+                reason="rate_limited",
+            )
+        raise
     if account is None:
         _record_audit_event(
             request=request,

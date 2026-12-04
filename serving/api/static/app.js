@@ -3016,22 +3016,6 @@
   // --------------------------------------------------------------------------
   // Authentication Flow (Login, Logout, Role Switch, Session Bootstrap)
   // --------------------------------------------------------------------------
-  const DEMO_ACCOUNTS = {
-    admin: { identifier: "admin@metropulse.dc", pass: "Admin@Metro2026!" },
-    user: { identifier: "analyst@metropulse.dc", pass: "Analyst@Metro2026!" }
-  };
-
-  function fillDemoCredentials(roleKey) {
-    const preset = DEMO_ACCOUNTS[roleKey];
-    if (!preset) return;
-    const idInput = document.getElementById("login-identifier");
-    const pwInput = document.getElementById("login-password");
-    if (idInput) idInput.value = preset.identifier;
-    if (pwInput) pwInput.value = preset.pass;
-    showLoginError("");
-    document.getElementById("login-submit-btn")?.focus();
-  }
-
   async function enterAuthenticatedApp(targetPage = null) {
     updateRoleUI();
     setAuthView("authenticated");
@@ -3153,8 +3137,6 @@
   // --------------------------------------------------------------------------
   function bindEvents() {
     document.getElementById("login-form")?.addEventListener("submit", handleLoginSubmit);
-    document.getElementById("demo-fill-admin")?.addEventListener("click", () => fillDemoCredentials("admin"));
-    document.getElementById("demo-fill-analyst")?.addEventListener("click", () => fillDemoCredentials("user"));
     document.getElementById("toggle-password-btn")?.addEventListener("click", () => {
       const pw = document.getElementById("login-password");
       const btn = document.getElementById("toggle-password-btn");
