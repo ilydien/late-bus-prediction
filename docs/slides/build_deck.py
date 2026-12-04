@@ -362,7 +362,7 @@ def slide_status(prs):
     kpis = [
         ("27 / 27", "Service probe sehat", PALETTE[0][0]),
         ("10", "Alert rule aktif", PALETTE[1][0]),
-        ("76", "Unit test lulus", PALETTE[2][0]),
+        ("85", "Unit test lulus", PALETTE[2][0]),
         ("4 / 4", "Spock replikasi", PALETTE[3][0]),
     ]
     for idx, (value, label, accent) in enumerate(kpis):
@@ -428,7 +428,7 @@ def slide_work(prs):
         ("Logging", "Semua service menulis JSON dengan service, level, dan run_id; Vector mengklasifikasi log infrastruktur non-JSON.", PALETTE[0]),
         ("Health & alert", "Probe diperluas ke 27 layanan; 10 rule vmalert (job gagal, lag, service down, replikasi, DLQ) diteruskan ke Telegram.", PALETTE[1]),
         ("Dashboard /pipeline", "Tata letak 3 tier: jalur kritis real-time, CDC/batch/MLOps, dan infra ops; status UP/DEGRADED/DOWN.", PALETTE[2]),
-        ("Keamanan", "RBAC 3 peran (viewer/operator/admin), uji 401 & 403, audit log akses sensitif di /v1/admin/audit.", PALETTE[3]),
+        ("Keamanan", "Login sesi email/password + API key (viewer/operator/admin), lockout 12×/5 mnt, startup fail-closed, audit di /v1/admin/audit.", PALETTE[3]),
         ("Recovery", "Backup ber-checksum, restore terverifikasi, dan drill failover Spock nyata (RPO 0).", PALETTE[0]),
         ("Benchmark & ADR", "Harness benchmark + CSV, ADR-01…05, resource budget, dan evidence matrix F-01…F-20.", PALETTE[1]),
     ]
@@ -472,8 +472,8 @@ def slide_evidence(prs):
          size=8.5, color=GRAY)
 
     kpi_cards(slide, [
-        ("598.251", "Baris Silver", PALETTE[3][0]),
-        ("12.567", "Prediksi Gold", PALETTE[2][0]),
+        ("626.031", "Baris Silver", PALETTE[3][0]),
+        ("39.952", "Prediksi Gold", PALETTE[2][0]),
         ("@champion", "LightGBM v1 di MLflow", PALETTE[1][0]),
         ("10 / 10", "Scrape target UP", PALETTE[0][0]),
     ], Inches(5.1), height=Inches(1.15))
@@ -529,29 +529,29 @@ def slide_alerts(prs):
 
 def slide_security(prs):
     slide = new_slide(prs)
-    slide_header(slide, "Kontrol akses & audit", "Tiga peran, penolakan yang tercatat, dan secret yang tidak pernah masuk Git.",
+    slide_header(slide, "Kontrol akses & audit", "Sesi email/password + API key, lockout, dan startup yang menolak kredensial default.",
                  kicker="F-16")
 
     rows = [
-        ["Peran", "Token env", "Boleh akses"],
-        ["viewer", "API_VIEWER_KEY", "transit, prediksi, stream"],
+        ["Aktor", "Kredensial", "Boleh akses"],
+        ["viewer", "sesi analyst / API_VIEWER_KEY", "transit, prediksi, stream"],
         ["operator", "API_OPERATOR_KEY", "+ ops overview & logs"],
-        ["admin", "API_ADMIN_KEY", "+ audit & test-alert"],
+        ["admin", "sesi admin / API_ADMIN_KEY", "+ users, audit, DLQ, export"],
     ]
     table(slide, rows, MARGIN, Inches(2.02), Inches(5.2),
-          [Inches(0.95), Inches(1.85), Inches(2.4)], row_h=Inches(0.42),
-          head_size=9, body_size=9)
+          [Inches(0.85), Inches(2.05), Inches(2.3)], row_h=Inches(0.46),
+          head_size=8.5, body_size=8.5)
 
-    text(slide, "Hasil uji akses", MARGIN, Inches(3.85), Inches(4.0), Inches(0.3),
+    text(slide, "Hasil uji akses", MARGIN, Inches(3.95), Inches(4.0), Inches(0.3),
          size=10, bold=True, color=INK)
     checks = [
-        ("tanpa key → /v1/freshness", "401", AMBER, AMBER_TINT),
-        ("viewer → /v1/ops/overview", "403", AMBER, AMBER_TINT),
-        ("operator → /v1/ops/overview", "200", GREEN, GREEN_TINT),
+        ("password demo lama → login", "401", AMBER, AMBER_TINT),
+        ("analyst → /v1/ops/overview", "403", AMBER, AMBER_TINT),
+        ("12 login gagal → login benar", "429", AMBER, AMBER_TINT),
         ("admin → /v1/admin/audit", "200", GREEN, GREEN_TINT),
     ]
     for idx, (label, code, accent, tint) in enumerate(checks):
-        top = Inches(4.2) + idx * Inches(0.42)
+        top = Inches(4.3) + idx * Inches(0.42)
         text(slide, label, MARGIN, top + Inches(0.03), Inches(4.2), Inches(0.28),
              size=9.5, color=INK)
         badge(slide, code, MARGIN + Inches(4.35), top, accent=accent, tint=tint,
@@ -559,24 +559,25 @@ def slide_security(prs):
 
     box_left = MARGIN + Inches(5.62)
     box_w = CONTENT_W - Inches(5.62)
-    shape(slide, MSO_SHAPE.ROUNDED_RECTANGLE, box_left, Inches(2.02), box_w, Inches(3.0),
+    shape(slide, MSO_SHAPE.ROUNDED_RECTANGLE, box_left, Inches(2.02), box_w, Inches(3.25),
           fill=GREEN_TINT, line=None, radius=0.05)
-    text(slide, "HIGIENITAS SECRET", box_left + Inches(0.28), Inches(2.22), box_w - Inches(0.5),
+    text(slide, "HIGIENITAS KREDENSIAL", box_left + Inches(0.28), Inches(2.22), box_w - Inches(0.5),
          Inches(0.3), size=9, bold=True, color=GREEN)
     text(slide,
-         "• Semua kunci hanya di .env (di-ignore Git)\n"
-         "• .env.example berisi placeholder kosong\n"
-         "• Satu API key bocor di template lama sudah dicabut\n"
-         "• CORS dibatasi ke origin dashboard\n"
-         "• Server hanya bind 127.0.0.1",
-         box_left + Inches(0.28), Inches(2.55), box_w - Inches(0.55), Inches(2.2),
-         size=9.5, color=INK, line_spacing=1.6)
+         "• PBKDF2 200k + JWT HttpOnly/SameSite\n"
+         "• Password demo lama sudah dirotasi\n"
+         "• Startup gagal tanpa AUTH_SECRET_KEY\n"
+         "• Lockout 12/5 mnt per IP+akun\n"
+         "• Halaman login tidak memuat password\n"
+         "• CORS dibatasi, server bind 127.0.0.1",
+         box_left + Inches(0.28), Inches(2.55), box_w - Inches(0.55), Inches(2.4),
+         size=9, color=INK, line_spacing=1.5)
 
-    text(slide, "Audit tersimpan di ring buffer 250 event dan ikut terkirim ke VictoriaLogs (job=\"security_audit\").",
-         box_left + Inches(0.28), Inches(5.2), box_w - Inches(0.55), Inches(0.6),
-         size=8.5, color=GRAY, line_spacing=1.4)
+    text(slide, "Audit: login_success/failed/rate_limited, access_denied → ring buffer 250 event + VictoriaLogs (job=\"security_audit\").",
+         box_left + Inches(0.28), Inches(5.42), box_w - Inches(0.55), Inches(0.6),
+         size=8, color=GRAY, line_spacing=1.35)
 
-    footer(slide, 6, "docs/security_audit.md · tests/test_serving_api.py::SecurityRbacTest")
+    footer(slide, 6, "docs/security_audit.md · tests/test_serving_api.py (lockout, fail-closed, RBAC)")
 
 
 def slide_recovery(prs):
@@ -680,7 +681,7 @@ def slide_next(prs):
     steps = [
         "Lengkapi PPT final & video demo (pakai docs/demo_script.md)",
         "Aktifkan jadwal retrain setelah data live 2026 mencukupi",
-        "Tambah TLS + rate limit untuk demo yang lebih aman",
+        "Tambah TLS, pencabutan token (revocation), dan MFA opsional",
         "Isi tabel kontribusi anggota dan tanda tangan bukti commit",
     ]
     for idx, item in enumerate(steps):

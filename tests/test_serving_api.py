@@ -3,11 +3,20 @@ import json
 import os
 import unittest
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+# Also provision credentials for `python -m unittest`, where conftest.py is not loaded.
+os.environ.setdefault("AUTH_SECRET_KEY", "test-only-session-secret-0123456789abcdef")
+os.environ.setdefault("AUTH_ADMIN_PASSWORD", "TestAdmin!234567")
+os.environ.setdefault("AUTH_USER_PASSWORD", "TestAnalyst!234567")
+
 import main
+
+ADMIN_PASSWORD = os.environ["AUTH_ADMIN_PASSWORD"]
+ANALYST_PASSWORD = os.environ["AUTH_USER_PASSWORD"]
 
 
 class FakeCursor:
@@ -118,7 +127,7 @@ class ServingApiTest(unittest.TestCase):
         self.client = TestClient(main.app)
         login_resp = self.client.post(
             "/v1/auth/login",
-            json={"identifier": "admin@metropulse.dc", "password": "Admin@Metro2026!"},
+            json={"identifier": "admin@metropulse.dc", "password": ADMIN_PASSWORD},
         )
         self.assertEqual(login_resp.status_code, 200)
 
@@ -403,12 +412,14 @@ class ServingApiTest(unittest.TestCase):
         for marker in (
             "auth-gate",
             "login-form",
-            "demo-fill-admin",
-            "demo-fill-analyst",
+            "demo-role-card",
             "pipeline-locked-view",
             "admin-governance-panel",
         ):
             self.assertIn(marker, login_page.text)
+        # Credentials live in .env only; the login page must never publish them.
+        for secret_marker in ("Admin@Metro2026!", "Analyst@Metro2026!", "AUTH_ADMIN_PASSWORD="):
+            self.assertNotIn(secret_marker, login_page.text)
 
         me = anon.get("/v1/auth/me")
         self.assertEqual(me.status_code, 200)
@@ -436,11 +447,59 @@ class ServingApiTest(unittest.TestCase):
         self.assertEqual(bad.status_code, 401)
         self.assertIn("Invalid credentials", bad.json()["detail"])
 
+    def test_login_lockout_after_repeated_failures(self):
+        attacker = TestClient(main.app)
+        with patch.object(main, "client_ip_of", return_value="198.51.100.77"):
+            for _ in range(main.auth_mod._RATE_LIMIT_MAX_FAILURES):
+                resp = attacker.post(
+                    "/v1/auth/login",
+                    json={"identifier": "admin@metropulse.dc", "password": "WrongPassword123!"},
+                )
+                self.assertEqual(resp.status_code, 401)
+
+            # Correct password is refused while the lockout window is active.
+            locked = attacker.post(
+                "/v1/auth/login",
+                json={"identifier": "admin@metropulse.dc", "password": ADMIN_PASSWORD},
+            )
+            self.assertEqual(locked.status_code, 429)
+            self.assertEqual(locked.headers.get("retry-after"), "300")
+            self.assertIn("Too many failed login attempts", locked.json()["detail"])
+
+        # A different client IP is not affected by another client's failures.
+        with patch.object(main, "client_ip_of", return_value="198.51.100.78"):
+            clean = attacker.post(
+                "/v1/auth/login",
+                json={"identifier": "admin@metropulse.dc", "password": ADMIN_PASSWORD},
+            )
+            self.assertEqual(clean.status_code, 200)
+
+        audit = self.client.get("/v1/admin/audit?limit=50").json()["entries"]
+        self.assertIn("login_rate_limited", [e["event"] for e in audit])
+
+    def test_forwarded_for_is_ignored_without_trust_proxy(self):
+        request = SimpleNamespace(
+            headers={"x-forwarded-for": "203.0.113.9, 10.0.0.1"},
+            client=SimpleNamespace(host="172.18.0.1"),
+        )
+        self.assertEqual(main.auth_mod.client_ip_of(request), "172.18.0.1")
+        with patch.object(main.auth_mod, "_TRUST_PROXY", True):
+            self.assertEqual(main.auth_mod.client_ip_of(request), "203.0.113.9")
+
+    def test_auth_module_fails_closed_without_secrets(self):
+        with self.assertRaises(RuntimeError) as missing:
+            main.auth_mod._require_env("AUTH_DOES_NOT_EXIST_FOR_TEST", 32)
+        self.assertIn("AUTH_DOES_NOT_EXIST_FOR_TEST", str(missing.exception))
+
+        with patch.dict(os.environ, {"AUTH_TOO_SHORT_FOR_TEST": "short"}):
+            with self.assertRaises(RuntimeError):
+                main.auth_mod._require_env("AUTH_TOO_SHORT_FOR_TEST", 32)
+
     def test_non_admin_rbac_allows_transit_blocks_ops_and_admin(self):
         analyst = TestClient(main.app)
         resp = analyst.post(
             "/v1/auth/login",
-            json={"identifier": "analyst@metropulse.dc", "password": "Analyst@Metro2026!"},
+            json={"identifier": "analyst@metropulse.dc", "password": ANALYST_PASSWORD},
         )
         self.assertEqual(resp.status_code, 200)
         payload = resp.json()
@@ -480,6 +539,8 @@ class ServingApiTest(unittest.TestCase):
         for u in users:
             self.assertNotIn("password_hash", u)
             self.assertNotIn("password", u)
+            self.assertIn(u["rbac_role"], {"admin", "viewer"})
+            self.assertEqual(u["can_ops"], u["is_admin"])
 
         dlq_resp = self.client.get("/v1/admin/dlq")
         self.assertEqual(dlq_resp.status_code, 200)
@@ -499,7 +560,7 @@ class ServingApiTest(unittest.TestCase):
         # Bearer token works on a cookie-less client
         token = self.client.post(
             "/v1/auth/login",
-            json={"identifier": "admin", "password": "Admin@Metro2026!"},
+            json={"identifier": "admin", "password": ADMIN_PASSWORD},
         ).json()["token"]
         bearer_client = TestClient(main.app)
         self.assertEqual(
@@ -511,6 +572,8 @@ class ServingApiTest(unittest.TestCase):
         out = self.client.post("/v1/auth/logout")
         self.assertEqual(out.status_code, 200)
         self.assertFalse(out.json()["authenticated"])
+        self.assertIn("Max-Age=0", out.headers.get("set-cookie", ""))
+        self.assertIn("HttpOnly", out.headers.get("set-cookie", ""))
         self.assertEqual(self.client.get("/v1/admin/users").status_code, 401)
 
     def test_traffic_corridors_realtime_plus_move_comparison_and_move_only(self):

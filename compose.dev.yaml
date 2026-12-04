@@ -202,13 +202,13 @@ services:
       - ./configs/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
     depends_on:
       spock-silver-1:
-        condition: service_started
+        condition: service_healthy
       spock-silver-2:
-        condition: service_started
+        condition: service_healthy
       spock-gold-1:
-        condition: service_started
+        condition: service_healthy
       spock-gold-2:
-        condition: service_started
+        condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8404/ || exit 1"]
       interval: 5s
@@ -1499,11 +1499,14 @@ services:
       VM_URL: http://victoriametrics:8428
       VL_URL: http://victorialogs:9428
       VMALERT_URL: http://vmalert:8880
-      AUTH_SECRET_KEY: ${AUTH_SECRET_KEY:-metropulse-dev-session-secret-2026}
-      AUTH_ADMIN_EMAIL: ${AUTH_ADMIN_EMAIL:-admin@metropulse.dc}
-      AUTH_ADMIN_PASSWORD: ${AUTH_ADMIN_PASSWORD:-Admin@Metro2026!}
-      AUTH_USER_EMAIL: ${AUTH_USER_EMAIL:-analyst@metropulse.dc}
-      AUTH_USER_PASSWORD: ${AUTH_USER_PASSWORD:-Analyst@Metro2026!}
+      AUTH_SECRET_KEY: ${AUTH_SECRET_KEY:?set AUTH_SECRET_KEY in .env}
+      AUTH_ADMIN_EMAIL: ${AUTH_ADMIN_EMAIL:?set AUTH_ADMIN_EMAIL in .env}
+      AUTH_ADMIN_PASSWORD: ${AUTH_ADMIN_PASSWORD:?set AUTH_ADMIN_PASSWORD in .env}
+      AUTH_USER_EMAIL: ${AUTH_USER_EMAIL:?set AUTH_USER_EMAIL in .env}
+      AUTH_USER_PASSWORD: ${AUTH_USER_PASSWORD:?set AUTH_USER_PASSWORD in .env}
+      AUTH_SESSION_TTL_SECONDS: ${AUTH_SESSION_TTL_SECONDS:-43200}
+      AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-false}
+      AUTH_TRUST_PROXY: ${AUTH_TRUST_PROXY:-false}
       API_AUTH_ENABLED: ${API_AUTH_ENABLED:-true}
       API_VIEWER_KEY: ${API_VIEWER_KEY:-}
       API_OPERATOR_KEY: ${API_OPERATOR_KEY:-}

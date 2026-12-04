@@ -10,11 +10,17 @@ docker compose -f compose.dev.yaml --profile dev up -d
 docker compose -f compose.dev.yaml --profile dev ps          # semua healthy
 export OP=$(grep ^API_OPERATOR_KEY .env | cut -d= -f2)
 export AD=$(grep ^API_ADMIN_KEY .env | cut -d= -f2)
+grep ^AUTH_ .env                                             # email + password login
 ```
 
-Tab browser yang disiapkan: `http://localhost:18000` (Executive Pulse),
-`/pipeline`, `http://localhost:5000` (MLflow), `http://localhost:31311` (NATS NUI),
+Tab browser yang disiapkan: `http://localhost:18000/login` (sign in),
+`http://localhost:18000` (Executive Pulse), `/pipeline`,
+`http://localhost:5000` (MLflow), `http://localhost:31311` (NATS NUI),
 `http://localhost:8404` (HAProxy stats), Telegram desktop.
+
+> **Jangan tampilkan password di layar.** Login memakai
+> `AUTH_ADMIN_EMAIL`/`AUTH_ADMIN_PASSWORD` dari `.env`; password tidak pernah
+> ditampilkan di halaman login atau repo.
 
 ## 1. Problem statement & arsitektur (2 menit)
 
@@ -72,14 +78,30 @@ curl -s -X POST http://localhost:18000/v1/predictions/validate \
 
 ## 6. Dashboard (3 menit)
 
+- Sign in sebagai admin di `/login` (email + password dari `.env`); tunjukkan
+  badge **ADMIN** dan tombol **Sign out**.
 - Executive Pulse: SLA %, distribusi delay, hotspot rute/koridor.
 - Live Fleet Map: posisi bus + diagnosa penyebab per bus.
 - ML Forecast: prediksi +15 menit vs aktual, MAE.
 - `/pipeline`: Tier 1/2/3, Spock per-node, TomTom quota, job performance,
   Live Log Explorer (klik baris → JSON inspector).
 - Ganti tema ☀/☾ untuk menunjukkan konsistensi desain.
+- Catatan data: MOVE **opsional**. Bila `TOMTOM_MOVE_API_KEY` kosong, kartu
+  koridor menampilkan **"TomTom Live"** (bukan `Live + MOVE`) dan kolom
+  `vs MOVE` kosong — ini perilaku yang diharapkan, bukan error.
 
-## 7. Security (2 menit)
+## 7. Security (3 menit)
+
+**Session login & role gate:**
+
+1. Sign out, lalu login sebagai **analyst** (`AUTH_USER_EMAIL` / password).
+2. Buka `/pipeline` → muncul gate **"Admin Privileges Required"**; sidebar
+   Pipeline tetap terlihat tetapi konten admin tidak.
+3. `curl` dengan cookie analyst ke `/v1/ops/overview` → `403`; ke
+   `/v1/freshness` → `200`.
+4. Login kembali sebagai admin untuk demo selanjutnya.
+
+**API key & audit:**
 
 ```bash
 curl -s -o /dev/null -w "%{http_code}\n" http://localhost:18000/v1/freshness       # 401
@@ -87,7 +109,13 @@ curl -s -o /dev/null -w "%{http_code}\n" -H "X-API-Key: $(grep ^API_VIEWER_KEY .
   http://localhost:18000/v1/ops/overview                                            # 403
 curl -s -H "X-API-Key: $AD" http://localhost:18000/v1/admin/audit | head -c 400     # 200 + audit
 ```
-- Tunjukkan `.env.example` tidak berisi key; `.env` di `.gitignore`.
+
+- Tunjukkan event `login_success`, `login_failed`, `access_denied` di
+  **Security & Auth Audit Log** pada `/pipeline`.
+- Sebutkan lockout: 12 kegagalan / 5 menit per IP+akun → `429`
+  (`Retry-After: 300`); jangan didemokan berulang agar akun tidak terkunci.
+- Tunjukkan `.env.example` tidak berisi key/password; `.env` di `.gitignore`,
+  dan `serving-api` menolak start bila `AUTH_*` kosong.
 
 ## 8. Alerting nyata (2 menit)
 
@@ -109,6 +137,10 @@ docker compose -f compose.dev.yaml --profile dev start spock-silver-1
 docker compose -f compose.dev.yaml --profile dev exec -T spock-silver-1 \
   psql -U postgres -d wmata -c "SELECT subscription_name,status FROM spock.sub_show_status();"
 ```
+- HAProxy kini me-resolve ulang DNS Docker secara otomatis; bila node dibuat
+  ulang dengan IP baru, log menampilkan
+  `IP changed from '…' to '…' by 'docker/dns'` dan backend kembali `UP` tanpa
+  restart HAProxy (biasanya < 1 menit).
 - Lanjutkan dengan restore cepat: `./tools/restore.sh <backup> --verify-only`.
 
 ## 10. Benchmark & penutup (2 menit)

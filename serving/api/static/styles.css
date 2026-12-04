@@ -2404,14 +2404,23 @@ body[data-auth="authenticated"] .auth-gate {
   color: var(--text-primary);
   font-family: inherit;
   text-align: left;
-  cursor: pointer;
-  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+  cursor: default;
 }
 
-.demo-role-card:hover {
-  border-color: var(--brand);
-  background: var(--brand-soft);
-  box-shadow: var(--shadow-xs);
+.auth-hint {
+  margin: 10px 2px 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.auth-hint code {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
 }
 
 .demo-role-top {

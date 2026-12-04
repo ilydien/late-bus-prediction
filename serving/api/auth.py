@@ -21,20 +21,38 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import Depends, HTTPException, Request, Response
+from fastapi import HTTPException, Request, Response
 
 SESSION_COOKIE_NAME = "metropulse_session"
 SESSION_TTL_SECONDS = int(os.environ.get("AUTH_SESSION_TTL_SECONDS", str(12 * 3600)))
 COOKIE_SECURE = os.environ.get("AUTH_COOKIE_SECURE", "false").strip().lower() in ("1", "true", "yes")
 _PBKDF2_ITERS = 200_000
+_SECRET_MIN_LEN = 32
+_PASSWORD_MIN_LEN = 12
 
-# Stable per-process fallback secret if AUTH_SECRET_KEY is not provided via env.
-_FALLBACK_SECRET = secrets.token_hex(32)
+
+def _require_env(name: str, min_length: int = 1) -> str:
+    """Read a required secret from the environment, failing closed when missing.
+
+    The serving API must never boot with a built-in demo password or an empty
+    signing key: a deployment that forgets .env would otherwise accept a
+    publicly known credential.
+    """
+    value = os.environ.get(name, "").strip()
+    if len(value) < min_length:
+        raise RuntimeError(
+            f"{name} must be set and at least {min_length} characters long. "
+            "Copy .env.example to .env and generate real values "
+            "(e.g. openssl rand -hex 32), then restart serving-api."
+        )
+    return value
+
+
+_SESSION_SECRET = _require_env("AUTH_SECRET_KEY", _SECRET_MIN_LEN)
 
 
 def _secret_bytes() -> bytes:
-    configured = os.environ.get("AUTH_SECRET_KEY", "").strip()
-    return (configured or _FALLBACK_SECRET).encode("utf-8")
+    return _SESSION_SECRET.encode("utf-8")
 
 
 def _b64url_encode(raw: bytes) -> str:
@@ -85,7 +103,11 @@ class UserAccount:
             "full_name": self.full_name,
             "title": self.title,
             "role": self.role,
+            # Session accounts map onto the two UI roles; the "operator" tier is
+            # reachable through API keys only (see _resolve_principal in main.py).
+            "rbac_role": "admin" if self.role == "admin" else "viewer",
             "is_admin": self.role == "admin",
+            "can_ops": self.role == "admin",
             "permissions": list(self.permissions),
         }
 
@@ -115,9 +137,13 @@ USER_PERMISSIONS: tuple[str, ...] = (
 
 def _build_default_accounts() -> dict[str, UserAccount]:
     admin_email = os.environ.get("AUTH_ADMIN_EMAIL", "admin@metropulse.dc").strip().lower()
-    admin_pass = os.environ.get("AUTH_ADMIN_PASSWORD", "Admin@Metro2026!")
     user_email = os.environ.get("AUTH_USER_EMAIL", "analyst@metropulse.dc").strip().lower()
-    user_pass = os.environ.get("AUTH_USER_PASSWORD", "Analyst@Metro2026!")
+    admin_pass = _require_env("AUTH_ADMIN_PASSWORD", _PASSWORD_MIN_LEN)
+    user_pass = _require_env("AUTH_USER_PASSWORD", _PASSWORD_MIN_LEN)
+    if admin_email == user_email:
+        raise RuntimeError("AUTH_ADMIN_EMAIL and AUTH_USER_EMAIL must be different accounts.")
+    if admin_pass == user_pass:
+        raise RuntimeError("AUTH_ADMIN_PASSWORD and AUTH_USER_PASSWORD must not be identical.")
 
     admin = UserAccount(
         user_id="usr_admin_01",
@@ -146,13 +172,25 @@ _ACCOUNTS: dict[str, UserAccount] = _build_default_accounts()
 _AUDIT_LOG: deque[dict[str, Any]] = deque(maxlen=200)
 _FAILED_ATTEMPTS: dict[str, list[float]] = {}
 _RATE_LIMIT_WINDOW_SEC = 300.0
-_RATE_LIMIT_MAX_FAILURES = 12
+_RATE_LIMIT_MAX_FAILURES = 12  # per client IP + identifier
+_IP_RATE_LIMIT_MAX_FAILURES = 40  # per client IP, stops username spraying
+_MAX_TRACKED_FAILURE_KEYS = 4096
+# Verified against when the identifier is unknown so response timing does not
+# reveal which emails exist.
+_DUMMY_HASH = hash_password(secrets.token_hex(16))
+
+
+# X-Forwarded-For is spoofable, so it is honoured only when the deployment sits
+# behind a reverse proxy that overwrites it (AUTH_TRUST_PROXY=true). Otherwise
+# the socket peer address is used, which keeps the login lockout meaningful.
+_TRUST_PROXY = os.environ.get("AUTH_TRUST_PROXY", "false").strip().lower() in ("1", "true", "yes")
 
 
 def client_ip_of(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for", "").strip()
-    if fwd:
-        return fwd.split(",")[0].strip()
+    if _TRUST_PROXY:
+        fwd = request.headers.get("x-forwarded-for", "").strip()
+        if fwd:
+            return fwd.split(",")[0].strip()
     if request.client and request.client.host:
         return request.client.host
     return "unknown"
@@ -196,44 +234,64 @@ def _find_account(identifier: str) -> UserAccount | None:
     return None
 
 
-def _is_rate_limited(key: str, now_ts: float | None = None) -> bool:
-    now = time.time() if now_ts is None else now_ts
+def _recent_failures(key: str, now: float) -> list[float]:
     cutoff = now - _RATE_LIMIT_WINDOW_SEC
     recent = [t for t in _FAILED_ATTEMPTS.get(key, []) if t >= cutoff]
     if recent:
         _FAILED_ATTEMPTS[key] = recent
     else:
         _FAILED_ATTEMPTS.pop(key, None)
-    return len(recent) >= _RATE_LIMIT_MAX_FAILURES
+    return recent
+
+
+def _is_rate_limited(key: str, limit: int, now_ts: float | None = None) -> bool:
+    now = time.time() if now_ts is None else now_ts
+    return len(_recent_failures(key, now)) >= limit
 
 
 def _record_failure(key: str, now_ts: float | None = None) -> None:
     now = time.time() if now_ts is None else now_ts
-    bucket = _FAILED_ATTEMPTS.setdefault(key, [])
-    bucket.append(now)
+    if len(_FAILED_ATTEMPTS) >= _MAX_TRACKED_FAILURE_KEYS:
+        cutoff = now - _RATE_LIMIT_WINDOW_SEC
+        for stale_key in [k for k, stamps in _FAILED_ATTEMPTS.items() if not stamps or stamps[-1] < cutoff]:
+            _FAILED_ATTEMPTS.pop(stale_key, None)
+    _FAILED_ATTEMPTS.setdefault(key, []).append(now)
 
 
-def _clear_failures(key: str) -> None:
-    _FAILED_ATTEMPTS.pop(key, None)
+def _clear_failures(*keys: str) -> None:
+    for key in keys:
+        _FAILED_ATTEMPTS.pop(key, None)
 
 
 def authenticate_user(identifier: str, password: str, ip: str = "unknown") -> UserAccount | None:
     ident_clean = identifier.strip().lower()
-    rl_key = f"{ip}|{ident_clean}"
-    if _is_rate_limited(rl_key):
+    identity_key = f"{ip}|{ident_clean}"
+    ip_key = f"ip|{ip}"
+    if _is_rate_limited(identity_key, _RATE_LIMIT_MAX_FAILURES) or _is_rate_limited(
+        ip_key, _IP_RATE_LIMIT_MAX_FAILURES
+    ):
         record_audit("login_rate_limited", ident_clean or "unknown", "anonymous", ip, "Too many failed sign-in attempts")
         raise HTTPException(
             status_code=429,
             detail="Too many failed login attempts. Please wait a few minutes and try again.",
+            headers={"Retry-After": str(int(_RATE_LIMIT_WINDOW_SEC))},
         )
 
     account = _find_account(ident_clean)
-    if account is None or not verify_password(password, account.password_hash):
-        _record_failure(rl_key)
+    if account is None:
+        # Equalize timing with a real verification before returning failure.
+        verify_password(password, _DUMMY_HASH)
+        _record_failure(identity_key)
+        _record_failure(ip_key)
+        record_audit("login_failed", ident_clean or "unknown", "anonymous", ip, "Invalid email/username or password")
+        return None
+    if not verify_password(password, account.password_hash):
+        _record_failure(identity_key)
+        _record_failure(ip_key)
         record_audit("login_failed", ident_clean or "unknown", "anonymous", ip, "Invalid email/username or password")
         return None
 
-    _clear_failures(rl_key)
+    _clear_failures(identity_key, ip_key)
     record_audit("login_success", account.email, account.role, ip, f"Signed in as {account.title}")
     return account
 
@@ -290,7 +348,13 @@ def set_session_cookie(response: Response, token: str, max_age: int = SESSION_TT
 
 
 def clear_session_cookie(response: Response) -> None:
-    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/", samesite="lax")
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path="/",
+        samesite="lax",
+        httponly=True,
+        secure=COOKIE_SECURE,
+    )
 
 
 def _extract_token(request: Request) -> str | None:
@@ -311,27 +375,6 @@ def get_optional_user(request: Request) -> dict[str, Any] | None:
     return acc.to_public_dict() if acc is not None else None
 
 
-def require_user(request: Request) -> dict[str, Any]:
-    user = get_optional_user(request)
-    if user is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication required. Please sign in to access MetroPulse DC.",
-        )
-    return user
-
-
-def require_admin(request: Request, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
-    if user.get("role") != "admin":
-        record_audit(
-            "access_denied",
-            str(user.get("email") or "unknown"),
-            str(user.get("role") or "user"),
-            client_ip_of(request),
-            f"Admin-only route blocked: {request.url.path}",
-        )
-        raise HTTPException(
-            status_code=403,
-            detail="Admin privileges required to access Operations & Pipeline diagnostics.",
-        )
-    return user
+# Authorization is enforced exclusively by main.require_role(), which resolves
+# both session users and API keys. Keeping a second, session-only dependency
+# here invited drift between the two RBAC paths, so it was removed.

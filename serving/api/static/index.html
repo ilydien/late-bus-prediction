@@ -11,7 +11,7 @@
     rel="stylesheet"
   />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=16" />
+  <link rel="stylesheet" href="/static/styles.css?v=17" />
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 </head>
@@ -238,41 +238,28 @@
             </button>
           </form>
 
-          <div class="auth-divider"><span>Demo Credentials</span></div>
+          <div class="auth-divider"><span>Demo Accounts</span></div>
 
           <div class="demo-role-grid">
-            <button
-              type="button"
-              class="demo-role-card"
-              id="demo-fill-admin"
-              data-demo-role="admin"
-              aria-label="Fill Admin demo credentials"
-            >
+            <div class="demo-role-card" data-demo-role="admin">
               <div class="demo-role-top">
                 <span class="demo-role-name">Platform Admin</span>
                 <span class="badge indigo">ADMIN</span>
               </div>
               <div class="demo-role-creds mono">admin@metropulse.dc</div>
-              <div class="demo-role-pass mono">Admin@Metro2026!</div>
               <div class="demo-role-scope">All 5 pages &middot; Pipeline Ops, Logs, DLQ &amp; CSV Export</div>
-            </button>
+            </div>
 
-            <button
-              type="button"
-              class="demo-role-card"
-              id="demo-fill-analyst"
-              data-demo-role="user"
-              aria-label="Fill Transit Analyst demo credentials"
-            >
+            <div class="demo-role-card" data-demo-role="user">
               <div class="demo-role-top">
                 <span class="demo-role-name">Transit Analyst</span>
                 <span class="badge emerald">NON-ADMIN</span>
               </div>
               <div class="demo-role-creds mono">analyst@metropulse.dc</div>
-              <div class="demo-role-pass mono">Analyst@Metro2026!</div>
               <div class="demo-role-scope">Pulse, Live Map, Root Cause &amp; ML Forecast (Ops locked)</div>
-            </button>
+            </div>
           </div>
+          <p class="auth-hint">Passwords are provisioned in <code>.env</code> (<code>AUTH_ADMIN_PASSWORD</code> / <code>AUTH_USER_PASSWORD</code>).</p>
         </div>
       </div>
     </main>
@@ -1502,6 +1489,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=16"></script>
+  <script src="/static/app.js?v=17"></script>
 </body>
 </html>
