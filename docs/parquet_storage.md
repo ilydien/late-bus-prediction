@@ -35,6 +35,13 @@ gold_parquet/
 ├── _manifest/
 │   └── <run_id>.json
 └── _latest.json
+
+gold_parquet_latest/            # active latest snapshot queried by Trino
+├── trip_delay_features/service_date=YYYY-MM-DD/
+├── route_hourly_delay/service_date=YYYY-MM-DD/
+├── route_daily_reliability/service_date=YYYY-MM-DD/
+├── route_ddot_features/
+└── model_predictions/model_version=<version>/
 ```
 
 ## Schedule
@@ -128,7 +135,8 @@ docker compose -f compose.dev.yaml --profile dev run --rm spark-submit \
 | ML training (future) | optional | reproducible dataset snapshot |
 | Analyst via Spark | yes | offline analysis |
 | API/dashboard | no | PostgreSQL serving |
-| Trino | not yet | needs S3/Hive/Iceberg catalog |
+| API/dashboard | no | PostgreSQL serving |
+| Trino | yes (`lake_parquet.gold.*`) | Hive FileMetastore + native S3 over `gold_parquet_latest/` (`configs/trino/init_lake_parquet.sql`) |
 
 ## Consistency
 

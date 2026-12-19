@@ -24,10 +24,12 @@ Tab browser yang disiapkan: `http://localhost:18000/login` (sign in),
 
 ## 1. Problem statement & arsitektur (2 menit)
 
-- Masalah: penumpang butuh tahu apakah bus akan **terlambat saat tiba di halte
-  akhir rute** (contoh A→B→C→D; yang diprediksi adalah delay di D).
+- Masalah: penumpang & operator butuh tahu **proyeksi keterlambatan bus 15 menit
+  ke depan** pada trip yang sedang berjalan (`target_deviation_15m`, rata-rata
+  deviasi 14–16 menit ke depan di sepanjang perjalanan) agar intervensi headway/
+  pengalihan penumpang bisa dilakukan lebih awal.
 - Tunjukkan diagram: sources → Bronze (SeaweedFS) → NATS → Spark → Silver/Gold
-  (Postgres+Spock) → MLflow/inference → Dashboard.
+  (Postgres+Spock + Parquet via Trino `lake_parquet`) → MLflow/inference → Dashboard.
 - Sebut 3 keputusan arsitektur: `ADR-01` broker, `ADR-02` storage, `ADR-04` ML.
 
 ## 2. Sumber data & batch (2 menit)
@@ -36,7 +38,7 @@ Tab browser yang disiapkan: `http://localhost:18000/login` (sign in),
 docker compose -f compose.dev.yaml --profile dev logs --tail=5 wmata-poller
 docker compose -f compose.dev.yaml --profile dev logs --tail=5 dlt
 ```
-- Tunjukkan poller live menulis `s3://wmata/bronze_2026/…` (306 bus / 60 s).
+- Tunjukkan poller live menulis `s3://wmata/bronze_2026/…` (~300 bus aktif / 60 s).
 - Tunjukkan `dlt` melewati tanggal yang sudah ada (`SKIP … ALL DONE`) → idempotensi.
 
 ## 3. Streaming & event-time (3 menit)
@@ -62,8 +64,9 @@ docker compose -f compose.dev.yaml --profile dev exec -T spock-gold-1 psql -U po
 
 ## 5. ML: training, registry, inference (3 menit)
 
-- MLflow UI: experiment `wmata-trip-delay`, model `trip_delay_lgbm` versi + alias
-  `champion`, metrik MAE/RMSE.
+- MLflow UI: experiment `wmata-trip-delay`, model `trip_delay_lgbm` dengan versi
+  terkomparasi (`champion` vs `challenger`), metrik MAE/RMSE/R²/F1 terhadap
+  `baseline_persistence` dan `baseline_route_hour`.
 - Log `stream-inference`: `Scored 1000 predictions (… late)` dan publikasi NATS.
 - Tunjukkan tabel `model_predictions` punya `input_record_id`, `model_version`,
   `inference_run_id`.
@@ -147,8 +150,10 @@ docker compose -f compose.dev.yaml --profile dev exec -T spock-silver-1 \
 
 - `docs/benchmark.md`: API p95 26 ms, lag p95 11 s, 11.600 rows/s, 22× speed-up
   SparkSession reuse.
-- Sebut batasan terbuka (Parquet bukan Iceberg, schedule retrain STOPPED, tanpa TLS
-  pada host demo) — menunjukkan kejujuran teknis.
+- Sebut batasan terbuka (Parquet imutabel via Trino `lake_parquet.gold` bukan
+  Iceberg/Delta — tanpa time travel / merge-on-read; schedule retrain `STOPPED`;
+  tanpa TLS pada host demo; serta kontribusi anggota tim F-20 perlu diisi) —
+  menunjukkan kejujuran teknis.
 
 ## Checklist bukti yang harus terlihat di video
 

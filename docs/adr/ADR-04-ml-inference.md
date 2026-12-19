@@ -6,8 +6,9 @@ Accepted — `ml/stream_inference.py`, `ml/batch_inference.py`,
 
 ## Context
 
-Target bisnis: memprediksi **keterlambatan bus saat tiba di halte akhir rute**
-(mis. rute A→B→C→D, yang diprediksi adalah delay di D). Prediksi harus
+Target bisnis: memprediksi **proyeksi keterlambatan bus 14–16 menit ke depan**
+(`target_deviation_15m`, jendela +15 menit pada `trip_key` yang sama dengan fitur
+`progress_pct` dan `time_to_end_min`). Prediksi harus
 tersedia saat operasional berjalan, dapat dikaitkan ke input record, dan
 tidak boleh membebani jalur kritis.
 

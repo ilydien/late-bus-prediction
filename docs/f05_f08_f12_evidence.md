@@ -111,9 +111,11 @@ target scrape VictoriaMetrics (`up`).
 ## 5. Regression tests
 
 ```text
-$ PYTHONPATH=.:ml:serving/api pytest tests/ --ignore=tests/test_train_helpers.py -q
-76 passed
+$ pytest -q
+94 passed, 1 skipped
 ```
 
-Termasuk test baru `tests/test_quality_quarantine.py` dan
-`test_prediction_payload_validation_valid_and_malformed`.
+Termasuk test `tests/test_quality_quarantine.py`,
+`test_prediction_payload_validation_valid_and_malformed`,
+`tests/test_merge_silver.py`, `test_security_response_headers_and_csp`, dan
+`test_jwt_jti_revocation_blocks_token_and_cookie_replay_after_logout`.

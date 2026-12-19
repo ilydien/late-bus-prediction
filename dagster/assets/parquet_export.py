@@ -2,6 +2,8 @@
 
 import json
 import os
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 
 import boto3
@@ -108,6 +110,32 @@ def _s3():
     )
 
 
+def _sync_trino_partitions(context: AssetExecutionContext) -> list[str]:
+    """Refresh Trino lake_parquet Hive partition metadata for partitioned tables."""
+    trino_url = os.environ.get("TRINO_URL", "http://trino:8080").rstrip("/")
+    synced: list[str] = []
+    for table, partition in TABLES.items():
+        if not partition:
+            continue
+        sql = f"CALL lake_parquet.system.sync_partition_metadata('gold', '{table}', 'FULL')"
+        req = urllib.request.Request(
+            f"{trino_url}/v1/statement",
+            data=sql.encode("utf-8"),
+            headers={"X-Trino-User": "dagster", "Content-Type": "text/plain"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        while payload.get("nextUri"):
+            with urllib.request.urlopen(payload["nextUri"], timeout=15) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+        if payload.get("error"):
+            raise RuntimeError(f"Trino sync {table} failed: {payload['error'].get('message')}")
+        synced.append(table)
+    context.log.info("trino lake_parquet partitions synced: %s", synced)
+    return synced
+
+
 @asset(
     deps=["gold_trip_delay_features"],
     group_name="gold",
@@ -129,7 +157,11 @@ def gold_parquet_export(context: AssetExecutionContext) -> MaterializeResult:
             SPARK_IMAGE,
             [
                 "--driver-memory",
-                "2g",
+                "1g",
+                "--total-executor-cores",
+                "1",
+                "--conf",
+                "spark.executor.memory=800m",
                 "/opt/spark/jobs/export_gold_parquet.py",
                 "--run-id",
                 run_id,
@@ -181,6 +213,10 @@ def gold_parquet_export(context: AssetExecutionContext) -> MaterializeResult:
             ContentType="application/json",
         )
         run_log.safe_finish_run(run_id, "success", row_counts=counts)
+        try:
+            _sync_trino_partitions(context)
+        except (urllib.error.URLError, RuntimeError, OSError) as exc:
+            context.log.warning("trino partition sync skipped: %s", exc)
         try:
             _cleanup_snapshots(context, run_id)
         except Exception as exc:  # noqa: BLE001 - retention must not fail export

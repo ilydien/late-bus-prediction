@@ -98,6 +98,7 @@ SPARK_MASTER = os.environ.get("SPARK_MASTER", "spark://spark-master:7077")
 SPARK_JOB = os.environ.get("SPARK_JOB", "/opt/spark/jobs/bronze_to_silver.py")
 SPARK_APP_NAME = os.environ.get("SPARK_APP_NAME", "wmata-silver-consumer")
 SPARK_DRIVER_MEMORY = os.environ.get("SPARK_DRIVER_MEMORY", "1g")
+SPARK_EXECUTOR_MEMORY = os.environ.get("SPARK_EXECUTOR_MEMORY", "").strip()
 SPARK_SHUFFLE_PARTITIONS = os.environ.get("SPARK_SHUFFLE_PARTITIONS", "8")
 SPARK_CORES_MAX = os.environ.get("SPARK_CORES_MAX", "").strip()
 SPARK_MODE = os.environ.get("CONSUMER_SPARK_MODE", "persistent").strip().lower()
@@ -779,6 +780,7 @@ def ensure_pyspark_paths(
     master: str = SPARK_MASTER,
     driver_memory: str = SPARK_DRIVER_MEMORY,
     cores_max: str = SPARK_CORES_MAX,
+    executor_memory: str = SPARK_EXECUTOR_MEMORY,
     configure_env: bool = True,
 ) -> list[str]:
     """Ensure PySpark, Py4J, and Spark job directory are importable on sys.path."""
@@ -807,6 +809,8 @@ def ensure_pyspark_paths(
         submit_parts = ["--master", master, "--driver-memory", driver_memory]
         if cores_max:
             submit_parts.extend(["--conf", f"spark.cores.max={cores_max}"])
+        if executor_memory:
+            submit_parts.extend(["--conf", f"spark.executor.memory={executor_memory}"])
         submit_parts.append("pyspark-shell")
         os.environ.setdefault("PYSPARK_SUBMIT_ARGS", " ".join(submit_parts))
 
@@ -823,6 +827,7 @@ class SparkRunner:
         driver_memory: str = SPARK_DRIVER_MEMORY,
         shuffle_partitions: str = SPARK_SHUFFLE_PARTITIONS,
         cores_max: str = SPARK_CORES_MAX,
+        executor_memory: str = SPARK_EXECUTOR_MEMORY,
         spark_home: str = SPARK_HOME,
         spark_job: str = SPARK_JOB,
         session_factory=None,
@@ -833,6 +838,7 @@ class SparkRunner:
         self.driver_memory = driver_memory
         self.shuffle_partitions = str(shuffle_partitions)
         self.cores_max = cores_max
+        self.executor_memory = executor_memory
         self.spark_home = spark_home
         self.spark_job = spark_job
         self._session_factory = session_factory
@@ -865,6 +871,7 @@ class SparkRunner:
                 master=self.master,
                 driver_memory=self.driver_memory,
                 cores_max=self.cores_max,
+                executor_memory=self.executor_memory,
                 configure_env=True,
             )
             from pyspark.sql import SparkSession
@@ -877,6 +884,8 @@ class SparkRunner:
             )
             if self.cores_max:
                 builder = builder.config("spark.cores.max", self.cores_max)
+            if self.executor_memory:
+                builder = builder.config("spark.executor.memory", self.executor_memory)
             spark = builder.getOrCreate()
             try:
                 spark.sparkContext.setLogLevel("WARN")

@@ -1,20 +1,23 @@
 # Test report
 
-## Host suite (serving, streaming, quality, governance)
+## Host suite (serving, streaming, silver merge, quality, governance)
 
 ```bash
-PYTHONPATH=.:ml:serving/api pytest tests/ --ignore=tests/test_train_helpers.py -q
+pytest -q
 ```
 
 ```text
-85 passed in ~4s
+94 passed, 1 skipped in 5.73s
 ```
+
+`tests/test_train_helpers.py` secara otomatis di-*skip* pada host jika `lightgbm` tidak terpasang, lalu dijalankan penuh di dalam image `wmata-ml`.
 
 | File | Tests | Covers |
 |---|---:|---|
-| `tests/test_serving_api.py` | 28 | FastAPI routes, session login/lockout, RBAC matrix, admin governance, CSV export, MOVE shape |
+| `tests/test_serving_api.py` | 30 | FastAPI routes, session login/lockout, RBAC matrix, admin governance, CSV export, MOVE shape, security/CSP headers, JWT `jti` revocation |
 | `tests/test_consumer_helpers.py` | 23 | Bronze consumer helpers, dedup, late-event/DLQ routing, MOVE payloads |
 | `tests/test_quality_checks.py` | 8 | 32 quality checks, `skipped` handling |
+| `tests/test_merge_silver.py` | 7 | Idempotent staging truncate, chunked `ctid` merge upsert/do-nothing, rollback, run_log |
 | `tests/test_shared_observability.py` | 6 | JSON logging + alert delivery guards |
 | `tests/test_health_monitor.py` | 5 | probes, Telegram relay, quota reader |
 | `tests/test_batch_inference.py` | 4 | batch scoring helpers |
@@ -43,10 +46,9 @@ PYTHONPATH=.:ml:serving/api pytest tests/ --ignore=tests/test_train_helpers.py -
 `tests/conftest.py` provisions throwaway `AUTH_*` values before importing
 `serving/api`, so the suite never depends on the developer's `.env`.
 
-## ML image suite (LightGBM / training helpers)
+## ML image suite (LightGBM / training & batch/merge helpers)
 
-`tests/test_train_helpers.py` needs the ML image (`lightgbm`, `mlflow`), so it is
-excluded from the host run:
+`tests/test_train_helpers.py` needs the ML image (`lightgbm`, `mlflow`), so the host `pytest` run skips it cleanly while `wmata-ml` runs it:
 
 ```bash
 docker run --rm --network wmata-lateness_wmata-lateness-dev \
@@ -54,16 +56,16 @@ docker run --rm --network wmata-lateness_wmata-lateness-dev \
   -v "$PWD/ml:/app" -v "$PWD/consumer:/app/consumer:ro" \
   -v "$PWD/tests:/app/tests:ro" -v "$PWD/quality:/app/quality:ro" \
   -v "$PWD/governance:/app/governance:ro" \
-  -e PYTHONPATH=/app wmata-ml \
-  sh -c 'cd /app && coverage run --source=train_trip_delay,batch_inference,promote_model,consumer,quality,governance -m unittest discover -s tests && coverage report -m'
+  -e PYTHONPATH=/app:/app/tests wmata-ml:latest \
+  sh -c 'cd /app && coverage run --source=train_trip_delay,batch_inference,promote_model,consumer.merge_silver,quality,governance -m unittest tests.test_train_helpers tests.test_batch_inference tests.test_promote_gate tests.test_merge_silver tests.test_quality_checks tests.test_quality_integration tests.test_quality_quarantine tests.test_run_log tests.test_run_log_db && coverage report -m'
 ```
 
 Last measured ML-image run:
 
 ```text
-Ran 30 tests in 0.045s
+Ran 35 tests in 0.274s
 OK
-TOTAL  943 statements  545 missed  42% coverage
+TOTAL  921 statements  424 missed  54% coverage
 ```
 
 Coverage by module (same run):
@@ -71,12 +73,12 @@ Coverage by module (same run):
 | Module | Coverage |
 |---|---:|
 | `batch_inference.py` | 41% |
-| `consumer/bronze_consumer.py` | 31% |
-| `consumer/merge_silver.py` | 0% |
+| `consumer/merge_silver.py` | 88% |
 | `governance/run_log.py` | 73% |
-| `promote_model.py` | 44% |
-| `quality/checks.py` | 70% |
-| `train_trip_delay.py` | 34% |
+| `promote_model.py` | 43% |
+| `quality/checks.py` | 69% |
+| `quality/quarantine.py` | 22% |
+| `train_trip_delay.py` | 55% |
 
 The total exceeds the F-18 minimum of 40%. The lowest modules are the
 DB/Spark orchestration paths (`merge_silver`, consumer main loop, training

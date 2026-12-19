@@ -362,7 +362,7 @@ def slide_status(prs):
     kpis = [
         ("27 / 27", "Service probe sehat", PALETTE[0][0]),
         ("10", "Alert rule aktif", PALETTE[1][0]),
-        ("85", "Unit test lulus", PALETTE[2][0]),
+        ("94", "Unit test host lulus", PALETTE[2][0]),
         ("4 / 4", "Spock replikasi", PALETTE[3][0]),
     ]
     for idx, (value, label, accent) in enumerate(kpis):
@@ -411,7 +411,7 @@ def slide_status(prs):
          MARGIN + Inches(0.25), Inches(5.79), Inches(6.0), Inches(0.26),
          size=9.5, bold=True, color=INK)
     text(slide,
-         "F-07  Parquet adalah snapshot imutabel, bukan Iceberg/Delta (tanpa time travel / merge-on-read) — alasan di ADR-07.\n"
+         "F-07  Parquet tersambung ke Trino (lake_parquet), tetap snapshot imutabel bukan Iceberg/Delta — ADR-07.\n"
          "F-20  PPT final, video demo, dan daftar kontribusi anggota masih harus dilengkapi tim.",
          MARGIN + Inches(0.25), Inches(6.04), CONTENT_W - Inches(0.5), Inches(0.5),
          size=8.5, color=GRAY, line_spacing=1.45)
@@ -428,7 +428,7 @@ def slide_work(prs):
         ("Logging", "Semua service menulis JSON dengan service, level, dan run_id; Vector mengklasifikasi log infrastruktur non-JSON.", PALETTE[0]),
         ("Health & alert", "Probe diperluas ke 27 layanan; 10 rule vmalert (job gagal, lag, service down, replikasi, DLQ) diteruskan ke Telegram.", PALETTE[1]),
         ("Dashboard /pipeline", "Tata letak 3 tier: jalur kritis real-time, CDC/batch/MLOps, dan infra ops; status UP/DEGRADED/DOWN.", PALETTE[2]),
-        ("Keamanan", "Login sesi email/password + API key (viewer/operator/admin), lockout 12×/5 mnt, startup fail-closed, audit di /v1/admin/audit.", PALETTE[3]),
+        ("Keamanan", "Login sesi JWT jti + revocation saat logout, API key RBAC, lockout, CSP/security headers, dan audit di /v1/admin/audit.", PALETTE[3]),
         ("Recovery", "Backup ber-checksum, restore terverifikasi, dan drill failover Spock nyata (RPO 0).", PALETTE[0]),
         ("Benchmark & ADR", "Harness benchmark + CSV, ADR-01…05, resource budget, dan evidence matrix F-01…F-20.", PALETTE[1]),
     ]
@@ -472,9 +472,9 @@ def slide_evidence(prs):
          size=8.5, color=GRAY)
 
     kpi_cards(slide, [
-        ("626.031", "Baris Silver", PALETTE[3][0]),
-        ("39.952", "Prediksi Gold", PALETTE[2][0]),
-        ("@champion", "LightGBM v1 di MLflow", PALETTE[1][0]),
+        ("3,14M+", "Baris Silver (2020+2026)", PALETTE[3][0]),
+        ("253k+", "Prediksi Gold", PALETTE[2][0]),
+        ("@champion", "LightGBM v2 di MLflow", PALETTE[1][0]),
         ("10 / 10", "Scrape target UP", PALETTE[0][0]),
     ], Inches(5.1), height=Inches(1.15))
 
@@ -564,10 +564,10 @@ def slide_security(prs):
     text(slide, "HIGIENITAS KREDENSIAL", box_left + Inches(0.28), Inches(2.22), box_w - Inches(0.5),
          Inches(0.3), size=9, bold=True, color=GREEN)
     text(slide,
-         "• PBKDF2 200k + JWT HttpOnly/SameSite\n"
-         "• Password demo lama sudah dirotasi\n"
-         "• Startup gagal tanpa AUTH_SECRET_KEY\n"
-         "• Lockout 12/5 mnt per IP+akun\n"
+         "• PBKDF2 200k + JWT jti HttpOnly/SameSite\n"
+         "• Revocation jti server-side saat logout\n"
+         "• Header CSP, X-Frame-Options, nosniff\n"
+         "• Startup fail-closed + lockout 12/5 mnt\n"
          "• Halaman login tidak memuat password\n"
          "• CORS dibatasi, server bind 127.0.0.1",
          box_left + Inches(0.28), Inches(2.55), box_w - Inches(0.55), Inches(2.4),
@@ -681,7 +681,7 @@ def slide_next(prs):
     steps = [
         "Lengkapi PPT final & video demo (pakai docs/demo_script.md)",
         "Aktifkan jadwal retrain setelah data live 2026 mencukupi",
-        "Tambah TLS, pencabutan token (revocation), dan MFA opsional",
+        "Tambah TLS dan MFA opsional di luar loopback demo",
         "Isi tabel kontribusi anggota dan tanda tangan bukti commit",
     ]
     for idx, item in enumerate(steps):
