@@ -30,16 +30,22 @@ Use a **two-tier analytical design**:
    - API/dashboard read from PostgreSQL.
    - Upserts, retries, and backfills are transactional.
 
-2. **Parquet snapshots in SeaweedFS** are the analytical copy.
-   - Path:
+2. **Parquet snapshots in SeaweedFS (plus Trino SQL catalog)** are the analytical copy.
+   - Versioned immutable snapshots:
 
      ```text
      s3://wmata/gold_parquet/<table>/version=<run_id>/
      ```
 
-   - Partitioned by `service_date` where applicable.
+   - Stable latest query path for Trino (`lake_parquet.gold.*`):
+
+     ```text
+     s3://wmata/gold_parquet_latest/<table>/
+     ```
+
+   - Partitioned by `service_date` (or `model_version` for `model_predictions`) where applicable.
    - Snappy compression.
-   - Immutable per `run_id`.
+   - Immutable per `run_id`, with automatic 7-version retention cleanup and Trino partition sync inside `dagster/assets/parquet_export.py`.
 
 3. A manifest is written for each snapshot:
 
@@ -76,19 +82,17 @@ Use a **two-tier analytical design**:
 
 ### Negative
 
-- Parquet files are not ACID/table-format; there is no merge-on-read.
+- Parquet files are not ACID/table-format; there is no merge-on-read or time-travel syntax (`AS OF` SQL).
 - Schema evolution is snapshot-level: old snapshots keep their old schema.
-- Trino needs an S3/Hive/Iceberg catalog before querying Parquet directly.
-- Retention must be managed manually or by a future job.
+- Cross-catalog SQL access works through Trino (`lake_parquet.gold.*` using Hive FileMetastore + native S3) alongside PostgreSQL (`gold_wmata.public.*`), while Trino partitions sync automatically during `gold_parquet_export` (`configs/trino/init_lake_parquet.sql`).
+- Retention keeps the latest 7 successful export versions (`PARQUET_RETENTION_VERSIONS=7`).
 
 ## Evidence
 
 - `spark/jobs/export_gold_parquet.py`
 - `spark/jobs/verify_parquet.py`
-- Dagster `gold_parquet_export`
-- `pipeline_runs` row for export
-- manifest in `s3://wmata/gold_parquet/_manifest/`
-- Parquet files under `version=<run_id>/`
+- `configs/trino/catalog/lake_parquet.properties` & `configs/trino/init_lake_parquet.sql`
+- Dagster `gold_parquet_export` (2+ versioned snapshots in `pipeline_runs` & SeaweedFS `_manifest/`)
+- Cross-catalog Trino SQL join between `lake_parquet.gold.*` and `gold_wmata.public.*`
 - schema evolution: `model_predictions` includes `status`, `error`,
   `inference_run_id`
-- replay: same `run_id` rerun produced the same row counts

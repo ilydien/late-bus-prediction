@@ -53,8 +53,8 @@ Incident
 ```
 
 RTO target demo: **< 2 menit** untuk failover DB, **< 15 menit** untuk restore
-penuh dari backup. RPO: **0** untuk data yang sudah ter-commit di PostgreSQL
-(replikasi sinkron ke node kedua untuk baris yang sudah direplikasi); **≤ 5
+penuh dari backup. RPO: **0** pada drill failover untuk transaksi yang sudah
+tereplikasi secara asinkron ke node kedua sebelum failover; **≤ 5
 menit** untuk data in-flight di NATS.
 
 ### 4. Bukti uji (drill nyata)

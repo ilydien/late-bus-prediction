@@ -72,12 +72,13 @@ def main() -> None:
         champ = None
         champ_version = None
 
-    if champ is None:
+    if champ is None or args.init_champion:
         client.set_registered_model_alias(
             MODEL_NAME, args.champion_alias, args.candidate_version
         )
+        reason = "INIT_CHAMPION" if args.init_champion else "NO_CHAMPION"
         print(
-            f"NO_CHAMPION set {args.champion_alias}=v{args.candidate_version}",
+            f"{reason} set {args.champion_alias}=v{args.candidate_version}",
             flush=True,
         )
         return

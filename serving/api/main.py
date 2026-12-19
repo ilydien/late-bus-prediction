@@ -39,6 +39,7 @@ from pydantic import BaseModel
 
 import auth as auth_mod
 from auth import (
+    COOKIE_SECURE,
     SESSION_TTL_SECONDS,
     authenticate_user,
     clear_session_cookie,
@@ -48,6 +49,7 @@ from auth import (
     get_optional_user,
     list_public_users,
     record_audit,
+    revoke_request_token,
     set_session_cookie,
 )
 
@@ -284,6 +286,34 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Authorization", "X-API-Key", "Content-Type"],
 )
+
+_CSP_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline' https://unpkg.com https://cdn.jsdelivr.net; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://unpkg.com; "
+    "font-src 'self' https://fonts.gstatic.com data:; "
+    "img-src 'self' data: blob: https://*.tile.openstreetmap.org https://tile.openstreetmap.org https://unpkg.com; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'none'"
+)
+
+
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+    response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+    response.headers.setdefault("Content-Security-Policy", _CSP_POLICY)
+    if request.url.path.startswith("/v1/") and "cache-control" not in response.headers:
+        response.headers["Cache-Control"] = "no-store"
+    if COOKIE_SECURE:
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -696,16 +726,17 @@ def auth_login(payload: LoginRequest, request: Request, response: Response):
 @app.post("/v1/auth/logout")
 def auth_logout(request: Request, response: Response):
     user = get_optional_user(request)
+    revoked = revoke_request_token(request)
     if user is not None:
         record_audit(
             "logout",
             str(user.get("email") or "unknown"),
             str(user.get("role") or "user"),
             client_ip_of(request),
-            "User signed out",
+            "User signed out (token revoked)" if revoked else "User signed out",
         )
     clear_session_cookie(response)
-    return {"authenticated": False, "user": None}
+    return {"authenticated": False, "revoked": revoked, "user": None}
 
 
 @app.get("/v1/auth/me")

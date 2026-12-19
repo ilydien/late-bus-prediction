@@ -739,6 +739,49 @@ class SecurityRbacTest(unittest.TestCase):
         self.assertIn(403, statuses)
         self.assertIn(200, statuses)
 
+    def test_security_response_headers_and_csp(self):
+        health = self.client.get("/health")
+        self.assertEqual(health.status_code, 200)
+        self.assertEqual(health.headers.get("x-content-type-options"), "nosniff")
+        self.assertEqual(health.headers.get("x-frame-options"), "DENY")
+        self.assertEqual(health.headers.get("referrer-policy"), "strict-origin-when-cross-origin")
+        self.assertEqual(health.headers.get("cross-origin-opener-policy"), "same-origin")
+        csp = health.headers.get("content-security-policy", "")
+        self.assertIn("frame-ancestors 'none'", csp)
+        self.assertIn("https://tile.openstreetmap.org", csp)
+
+        v1 = self.client.get("/v1/admin/config-summary", headers={"X-API-Key": "test-admin-key"})
+        self.assertEqual(v1.status_code, 200)
+        self.assertEqual(v1.headers.get("cache-control"), "no-store")
+
+    def test_jwt_jti_revocation_blocks_token_and_cookie_replay_after_logout(self):
+        c1 = TestClient(main.app)
+        login = c1.post("/v1/auth/login", json={"identifier": "admin", "password": ADMIN_PASSWORD})
+        self.assertEqual(login.status_code, 200)
+        token = login.json()["token"]
+        cookie_val = c1.cookies.get("metropulse_session")
+        self.assertEqual(token, cookie_val)
+
+        # Bearer and cookie both work before logout
+        self.assertEqual(
+            TestClient(main.app).get("/v1/admin/users", headers={"Authorization": f"Bearer {token}"}).status_code,
+            200,
+        )
+
+        # Logout revokes jti server-side
+        out = TestClient(main.app).post("/v1/auth/logout", headers={"Authorization": f"Bearer {token}"})
+        self.assertEqual(out.status_code, 200)
+        self.assertTrue(out.json().get("revoked"))
+
+        # Replaying old Bearer token or old cookie fails closed with 401
+        self.assertEqual(
+            TestClient(main.app).get("/v1/admin/users", headers={"Authorization": f"Bearer {token}"}).status_code,
+            401,
+        )
+        replay_cookie_client = TestClient(main.app)
+        replay_cookie_client.cookies.set("metropulse_session", cookie_val)
+        self.assertEqual(replay_cookie_client.get("/v1/admin/users").status_code, 401)
+
 
 if __name__ == "__main__":
     unittest.main()

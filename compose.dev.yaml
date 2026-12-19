@@ -1028,6 +1028,8 @@ services:
       SPARK_MASTER: spark://spark-master:7077
       SPARK_JOB: /opt/spark/jobs/bronze_to_silver.py
       SPARK_DRIVER_MEMORY: ${SPARK_DRIVER_MEMORY:-1g}
+      SPARK_EXECUTOR_MEMORY: ${SPARK_EXECUTOR_MEMORY:-800m}
+      SPARK_CORES_MAX: ${SPARK_CORES_MAX:-1}
       SPARK_SHUFFLE_PARTITIONS: ${SPARK_SHUFFLE_PARTITIONS:-8}
       CONSUMER_SPARK_MODE: ${CONSUMER_SPARK_MODE:-persistent}
       CONSUMER_SPARK_WARMUP: ${CONSUMER_SPARK_WARMUP:-true}
@@ -1101,14 +1103,19 @@ services:
       POSTGRES_SILVER_PASSWORD: ${POSTGRES_SILVER_PASSWORD:-postgres}
       POSTGRES_GOLD_USER: ${POSTGRES_GOLD_USER:-postgres}
       POSTGRES_GOLD_PASSWORD: ${POSTGRES_GOLD_PASSWORD:-postgres}
+      SEAWEEDFS_ACCESS_KEY: ${SEAWEEDFS_ACCESS_KEY:-seaweedfs-access-key}
+      SEAWEEDFS_SECRET_KEY: ${SEAWEEDFS_SECRET_KEY:-seaweedfs-secret-key}
     volumes:
       - ./configs/trino:/etc/trino:ro
+      - ./data/trino_metastore:/var/trino/metastore
     depends_on:
       db-ready:
         condition: service_completed_successfully
       spock-wire-silver:
         condition: service_completed_successfully
       spock-wire-gold:
+        condition: service_completed_successfully
+      seaweedfs-init:
         condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "/usr/lib/trino/bin/health-check"]

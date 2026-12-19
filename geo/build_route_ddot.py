@@ -25,7 +25,16 @@ S3_ENDPOINT = os.environ.get("SEAWEEDFS_S3_ENDPOINT", "http://seaweedfs:8333")
 ACCESS = os.environ.get("SEAWEEDFS_ACCESS_KEY", "seaweedfs-access-key")
 SECRET = os.environ.get("SEAWEEDFS_SECRET_KEY", "seaweedfs-secret-key")
 REGION = os.environ.get("AWS_REGION", "us-east-1")
-GTFS_KEY = "reference/gtfs_static/version=20200106/bus-gtfs-static.zip"
+GTFS_KEYS = tuple(
+    p.strip()
+    for p in os.environ.get(
+        "GTFS_STATIC_KEYS",
+        "reference/gtfs_static/version=20200106/bus-gtfs-static.zip,"
+        "reference/gtfs_static/version=20260913/bus-gtfs-static.zip",
+    ).split(",")
+    if p.strip()
+)
+GTFS_KEY = GTFS_KEYS[0]
 
 SILVER_HOST = os.environ.get("POSTGRES_SILVER_HOST", "haproxy")
 SILVER_PORT = os.environ.get("POSTGRES_SILVER_PORT", "5433")
@@ -49,13 +58,16 @@ def s3_client():
     )
 
 
-def gtfs_route_points() -> gpd.GeoDataFrame:
-    raw = s3_client().get_object(Bucket="wmata", Key=GTFS_KEY)["Body"].read()
+def _points_from_gtfs_bytes(raw: bytes) -> list[dict]:
     zf = zipfile.ZipFile(io.BytesIO(raw))
+
+    canonical_map: dict[str, str] = {}
+    for row in csv.DictReader(io.StringIO(zf.read("routes.txt").decode())):
+        canonical_map[row["route_id"]] = (row.get("route_short_name") or row["route_id"]).strip()
 
     trips = {}
     for row in csv.DictReader(io.StringIO(zf.read("trips.txt").decode())):
-        trips[row["trip_id"]] = row["route_id"]
+        trips[row["trip_id"]] = canonical_map.get(row["route_id"], row["route_id"])
 
     route_stops = defaultdict(set)
     for row in csv.DictReader(io.StringIO(zf.read("stop_times.txt").decode())):
@@ -75,9 +87,62 @@ def gtfs_route_points() -> gpd.GeoDataFrame:
         for stop_id in stop_ids:
             lonlat = stops.get(stop_id)
             if lonlat:
-                rows.append(
-                    {"route_id": route, "stop_id": stop_id, "geometry": Point(*lonlat)}
-                )
+                rows.append({"route_id": route, "stop_id": stop_id, "geometry": Point(*lonlat)})
+    return rows
+
+
+def _points_from_silver_fallback(existing_routes: set[str]) -> list[dict]:
+    """Supplement stop points using distinct GPS coordinates from Silver for routes absent in GTFS."""
+    conn = psycopg2.connect(
+        host=SILVER_HOST,
+        port=SILVER_PORT,
+        dbname="wmata",
+        user=USER,
+        password=PASSWORD,
+        connect_timeout=10,
+    )
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT DISTINCT route_id,
+                       round(lon::numeric, 3)::double precision AS lon_r,
+                       round(lat::numeric, 3)::double precision AS lat_r
+                FROM public.bus_trip_snapshot
+                WHERE route_id IS NOT NULL AND lat IS NOT NULL AND lon IS NOT NULL
+                """
+            )
+            fetched = cur.fetchall()
+    finally:
+        conn.close()
+
+    rows = []
+    for idx, (route_id, lon, lat) in enumerate(fetched):
+        if route_id in existing_routes:
+            continue
+        rows.append({"route_id": route_id, "stop_id": f"gps_{idx}", "geometry": Point(lon, lat)})
+    return rows
+
+
+def gtfs_route_points() -> gpd.GeoDataFrame:
+    client = s3_client()
+    rows: list[dict] = []
+    seen_routes: set[str] = set()
+    for key in GTFS_KEYS:
+        try:
+            raw = client.get_object(Bucket="wmata", Key=key)["Body"].read()
+        except Exception as exc:  # noqa: BLE001
+            print(f"WARN GTFS zip skipped ({key}: {exc})", flush=True)
+            continue
+        parsed = _points_from_gtfs_bytes(raw)
+        # Prefer newer/earlier order cleanly while preserving distinct routes
+        for item in parsed:
+            rows.append(item)
+            seen_routes.add(item["route_id"])
+
+    rows.extend(_points_from_silver_fallback(seen_routes))
+    if not rows:
+        raise RuntimeError("No route points could be loaded from GTFS zips or Silver fallback")
     return gpd.GeoDataFrame(rows, geometry="geometry", crs="EPSG:4326")
 
 

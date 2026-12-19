@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import lightgbm as lgb
@@ -34,8 +34,10 @@ FEATURESET = os.environ.get("FEATURESET", "without_ddot")
 TRIGGERED_BY = os.environ.get("MLFLOW_TRIGGERED_BY", "manual")
 WINDOW_WEEKS = int(os.environ.get("TRAIN_WINDOW_WEEKS", "12"))
 MIN_WEEKS = int(os.environ.get("TRAIN_MIN_WEEKS", "4"))
+MIN_DAYS = int(os.environ.get("TRAIN_MIN_DAYS", str(MIN_WEEKS * 7)))
 VALID_DAYS = int(os.environ.get("TRAIN_VALID_DAYS", "7"))
 TEST_DAYS = int(os.environ.get("TRAIN_TEST_DAYS", "7"))
+MAX_DATE_OVERRIDE = os.environ.get("TRAIN_MAX_DATE", "").strip()
 
 FEATURES = [
     "route_id",
@@ -61,18 +63,33 @@ FEATURES = [
     "dow_sin",
     "dow_cos",
 ]
+DDOT_FEATURES = (
+    "aadt_route_median",
+    "aadt_route_max",
+    "am_speed_ratio",
+    "am_speed_route_median",
+    "am_travel_time_per_km",
+)
 TARGET = "target_deviation_15m"
 
 PARAMS = {
-    "n_estimators": 2000,
-    "learning_rate": 0.05,
-    "num_leaves": 63,
-    "min_child_samples": 50,
+    "n_estimators": int(os.environ.get("LGBM_N_ESTIMATORS", "2000")),
+    "learning_rate": float(os.environ.get("LGBM_LEARNING_RATE", "0.05")),
+    "num_leaves": int(os.environ.get("LGBM_NUM_LEAVES", "63")),
+    "min_child_samples": int(os.environ.get("LGBM_MIN_CHILD_SAMPLES", "50")),
     "subsample": 0.8,
     "colsample_bytree": 0.8,
     "random_state": 42,
     "n_jobs": -1,
 }
+
+
+def select_features(featureset: str = FEATURESET) -> list[str]:
+    """Return active feature columns for the configured featureset."""
+    if str(featureset).strip().lower() == "with_ddot":
+        return list(FEATURES)
+    ddot_set = set(DDOT_FEATURES)
+    return [f for f in FEATURES if f not in ddot_set]
 
 
 def git_commit() -> str:
@@ -127,25 +144,28 @@ def load_data() -> pd.DataFrame:
         + FEATURES
     )
     with connect() as conn:
-        max_date = pd.read_sql(
-            "SELECT max(service_date) AS max_date FROM public.trip_delay_features", conn
-        ).iloc[0, 0]
+        if MAX_DATE_OVERRIDE:
+            max_date = date.fromisoformat(MAX_DATE_OVERRIDE)
+        else:
+            max_date = pd.read_sql(
+                "SELECT max(service_date) AS max_date FROM public.trip_delay_features", conn
+            ).iloc[0, 0]
         if max_date is None:
             raise RuntimeError("gold.trip_delay_features is empty")
         window_start = max_date - timedelta(weeks=WINDOW_WEEKS)
         query = (
             f"SELECT {cols} FROM public.trip_delay_features "
-            "WHERE service_date >= %s"
+            "WHERE service_date >= %s AND service_date <= %s"
         )
-        df = pd.read_sql(query, conn, params=(window_start,))
+        df = pd.read_sql(query, conn, params=(window_start, max_date))
 
     if df.empty:
-        raise RuntimeError(f"no gold rows since {window_start}")
+        raise RuntimeError(f"no gold rows between {window_start} and {max_date}")
     min_date = pd.to_datetime(df["service_date"]).min().date()
     span_days = (max_date - min_date).days
-    if span_days < MIN_WEEKS * 7:
+    if span_days < MIN_DAYS:
         raise RuntimeError(
-            f"training window too short: {span_days} days, need >= {MIN_WEEKS * 7}"
+            f"training window too short: {span_days} days, need >= {MIN_DAYS}"
         )
 
     # Rolling split: last TEST_DAYS days = test, preceding VALID_DAYS = valid.
@@ -313,14 +333,15 @@ def main() -> None:
         "valid": [len(valid), str(valid["service_date"].min()), str(valid["service_date"].max())],
         "test": [len(test), str(test["service_date"].min()), str(test["service_date"].max())],
     }
+    active_features = select_features(FEATURESET)
     dataset_hash = hashlib.sha256(
         json.dumps(split_manifest, sort_keys=True).encode()
     ).hexdigest()[:16]
-    feature_hash = hashlib.sha256(",".join(FEATURES).encode()).hexdigest()[:16]
+    feature_hash = hashlib.sha256(",".join(active_features).encode()).hexdigest()[:16]
 
-    X_train, y_train = train[FEATURES], train[TARGET]
-    X_valid, y_valid = valid[FEATURES], valid[TARGET]
-    X_test, y_test = test[FEATURES], test[TARGET]
+    X_train, y_train = train[active_features], train[TARGET]
+    X_valid, y_valid = valid[active_features], valid[TARGET]
+    X_test, y_test = test[active_features], test[TARGET]
 
     base_p = baseline_persistence(test)
     base_r = baseline_route_hour(train, test)
@@ -331,7 +352,7 @@ def main() -> None:
         mlflow.log_params({f"lgbm_{k}": v for k, v in PARAMS.items()})
         mlflow.log_params(
             {
-                "n_features": len(FEATURES),
+                "n_features": len(active_features),
                 "train_rows": len(train),
                 "valid_rows": len(valid),
                 "test_rows": len(test),
@@ -360,7 +381,7 @@ def main() -> None:
         mlflow.log_metrics({f"baseline_route_hour_{k}": v for k, v in base_r.items()})
         mlflow.log_dict(
             {
-                "features": FEATURES,
+                "features": active_features,
                 "split": {
                     "train": [str(train["service_date"].min()), str(train["service_date"].max())],
                     "valid": [str(valid["service_date"].min()), str(valid["service_date"].max())],

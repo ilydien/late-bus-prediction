@@ -257,44 +257,52 @@ def sync_silver_to_gold_live(limit: int = 1000) -> dict[str, int]:
                 (limit,),
             )
             snaps = cur.fetchall()
+            if not snaps:
+                return {"features_upserted": 0, "hourly_upserted": 0, "daily_upserted": 0}
 
-            cur.execute(
-                """
-                SELECT route_id, service_date, hour_local,
-                       count(*) AS trip_snapshots,
-                       count(DISTINCT trip_key) AS trips,
-                       avg(deviation_min) AS avg_deviation,
-                       percentile_cont(0.5) WITHIN GROUP (ORDER BY deviation_min) AS median_deviation,
-                       percentile_cont(0.9) WITHIN GROUP (ORDER BY deviation_min) AS p90_deviation,
-                       avg(CASE WHEN deviation_min <= 5 THEN 100.0 ELSE 0.0 END) AS on_time_pct,
-                       avg(CASE WHEN deviation_min > 5 THEN 100.0 ELSE 0.0 END) AS late_pct,
-                       avg(COALESCE(speed_kmh, 18.5)) AS avg_speed_kmh
-                FROM public.bus_trip_snapshot
-                WHERE route_id IS NOT NULL AND service_date IS NOT NULL AND hour_local IS NOT NULL
-                GROUP BY route_id, service_date, hour_local
-                """
-            )
-            hourly_rows = cur.fetchall()
+            active_dates = sorted({r["service_date"] for r in snaps if r.get("service_date") is not None})
+            hourly_rows = []
+            daily_rows = []
+            if active_dates:
+                cur.execute(
+                    """
+                    SELECT route_id, service_date, hour_local,
+                           count(*) AS trip_snapshots,
+                           count(DISTINCT trip_key) AS trips,
+                           avg(deviation_min) AS avg_deviation,
+                           percentile_cont(0.5) WITHIN GROUP (ORDER BY deviation_min) AS median_deviation,
+                           percentile_cont(0.9) WITHIN GROUP (ORDER BY deviation_min) AS p90_deviation,
+                           avg(CASE WHEN deviation_min <= 5 THEN 100.0 ELSE 0.0 END) AS on_time_pct,
+                           avg(CASE WHEN deviation_min > 5 THEN 100.0 ELSE 0.0 END) AS late_pct,
+                           avg(COALESCE(speed_kmh, 18.5)) AS avg_speed_kmh
+                    FROM public.bus_trip_snapshot
+                    WHERE route_id IS NOT NULL
+                      AND service_date = ANY(%s)
+                      AND hour_local IS NOT NULL
+                    GROUP BY route_id, service_date, hour_local
+                    """,
+                    (active_dates,),
+                )
+                hourly_rows = cur.fetchall()
 
-            cur.execute(
-                """
-                SELECT route_id, service_date,
-                       count(DISTINCT trip_key) AS trips,
-                       avg(deviation_min) AS avg_deviation,
-                       percentile_cont(0.5) WITHIN GROUP (ORDER BY deviation_min) AS median_deviation,
-                       percentile_cont(0.9) WITHIN GROUP (ORDER BY deviation_min) AS p90_deviation,
-                       avg(CASE WHEN deviation_min <= 5 THEN 100.0 ELSE 0.0 END) AS on_time_pct,
-                       avg(CASE WHEN deviation_min > 5 THEN 100.0 ELSE 0.0 END) AS late_pct,
-                       avg(COALESCE(speed_kmh, 18.5)) AS avg_speed_kmh
-                FROM public.bus_trip_snapshot
-                WHERE route_id IS NOT NULL AND service_date IS NOT NULL
-                GROUP BY route_id, service_date
-                """
-            )
-            daily_rows = cur.fetchall()
-
-    if not snaps:
-        return {"features_upserted": 0, "hourly_upserted": 0, "daily_upserted": 0}
+                cur.execute(
+                    """
+                    SELECT route_id, service_date,
+                           count(DISTINCT trip_key) AS trips,
+                           avg(deviation_min) AS avg_deviation,
+                           percentile_cont(0.5) WITHIN GROUP (ORDER BY deviation_min) AS median_deviation,
+                           percentile_cont(0.9) WITHIN GROUP (ORDER BY deviation_min) AS p90_deviation,
+                           avg(CASE WHEN deviation_min <= 5 THEN 100.0 ELSE 0.0 END) AS on_time_pct,
+                           avg(CASE WHEN deviation_min > 5 THEN 100.0 ELSE 0.0 END) AS late_pct,
+                           avg(COALESCE(speed_kmh, 18.5)) AS avg_speed_kmh
+                    FROM public.bus_trip_snapshot
+                    WHERE route_id IS NOT NULL
+                      AND service_date = ANY(%s)
+                    GROUP BY route_id, service_date
+                    """,
+                    (active_dates,),
+                )
+                daily_rows = cur.fetchall()
 
     feature_tuples = []
     for row in snaps:

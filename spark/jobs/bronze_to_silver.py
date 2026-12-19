@@ -25,7 +25,16 @@ S3_ENDPOINT = os.environ.get("SEAWEEDFS_S3_ENDPOINT", "http://seaweedfs:8333")
 ACCESS = os.environ.get("SEAWEEDFS_ACCESS_KEY", "seaweedfs-access-key")
 SECRET = os.environ.get("SEAWEEDFS_SECRET_KEY", "seaweedfs-secret-key")
 REGION = os.environ.get("AWS_REGION", "us-east-1")
-GTFS_ZIP = "reference/gtfs_static/version=20200106/bus-gtfs-static.zip"
+GTFS_ZIPS = tuple(
+    p.strip()
+    for p in os.environ.get(
+        "GTFS_STATIC_KEYS",
+        "reference/gtfs_static/version=20200106/bus-gtfs-static.zip,"
+        "reference/gtfs_static/version=20260913/bus-gtfs-static.zip",
+    ).split(",")
+    if p.strip()
+)
+GTFS_ZIP = GTFS_ZIPS[0]
 PG_HOST = os.environ.get("POSTGRES_SILVER_HOST", "haproxy")
 PG_PORT = os.environ.get("POSTGRES_SILVER_PORT", "5433")
 PG_USER = os.environ.get("POSTGRES_SILVER_USER", "postgres")
@@ -248,57 +257,50 @@ def _route_stats_from_staging(spark: SparkSession) -> None:
     write_jdbc(agg, "wmata", "public.route_stats_staging")
 
 
-def route_stats(spark: SparkSession) -> None:
-    global _GTFS_STATE
-    if _GTFS_STATE == "loaded":
-        return
-    if _GTFS_STATE == "missing":
-        _route_stats_from_staging(spark)
-        return
-
-    client = s3()
-    try:
-        body = client.get_object(Bucket="wmata", Key=GTFS_ZIP)["Body"].read()
-    except Exception as exc:  # noqa: BLE001 - derive fallback route_stats from staging snapshots
-        print(f"WARN GTFS zip unavailable ({exc}); deriving route_stats from staging snapshots", flush=True)
-        _GTFS_STATE = "missing"
-        _route_stats_from_staging(spark)
-        return
+def _parse_gtfs_zip_routes(body: bytes) -> dict[str, dict]:
+    """Extract per-route schedule stats from one GTFS static zip, streaming CSVs to cap RAM."""
     zf = zipfile.ZipFile(io.BytesIO(body))
 
-    routes = {}
-    for row in csv.DictReader(io.StringIO(zf.read("routes.txt").decode())):
-        routes[row["route_id"]] = row
+    raw_routes: dict[str, dict] = {}
+    canonical_map: dict[str, str] = {}
+    with zf.open("routes.txt") as fh, io.TextIOWrapper(fh, encoding="utf-8") as text:
+        for row in csv.DictReader(text):
+            canonical = (row.get("route_short_name") or row["route_id"]).strip()
+            canonical_map[row["route_id"]] = canonical
+            raw_routes[canonical] = row
 
-    trips = {}
+    trips: dict[str, str] = {}
     route_trips: dict[str, list[str]] = {}
-    for row in csv.DictReader(io.StringIO(zf.read("trips.txt").decode())):
-        trips[row["trip_id"]] = row["route_id"]
-        route_trips.setdefault(row["route_id"], []).append(row["trip_id"])
+    with zf.open("trips.txt") as fh, io.TextIOWrapper(fh, encoding="utf-8") as text:
+        for row in csv.DictReader(text):
+            canonical = canonical_map.get(row["route_id"], row["route_id"])
+            trips[row["trip_id"]] = canonical
+            route_trips.setdefault(canonical, []).append(row["trip_id"])
 
     first_dep: dict[str, int] = {}
     duration: dict[str, int] = {}
     stop_set: dict[str, set] = {}
-    for row in csv.DictReader(io.StringIO(zf.read("stop_times.txt").decode())):
-        trip = row["trip_id"]
-        route = trips.get(trip)
-        if not route:
-            continue
-        arr, dep = parse_hms(row["arrival_time"]), parse_hms(row["departure_time"])
-        if arr is not None:
-            if trip not in first_dep or arr < first_dep[trip]:
-                first_dep[trip] = arr
-            if trip not in duration:
-                duration[trip] = arr
-        if dep is not None:
-            if trip not in first_dep or dep < first_dep[trip]:
-                first_dep[trip] = dep
-            duration[trip] = dep
-        stop_set.setdefault(route, set()).add(row["stop_id"])
+    with zf.open("stop_times.txt") as fh, io.TextIOWrapper(fh, encoding="utf-8") as text:
+        for row in csv.DictReader(text):
+            trip = row["trip_id"]
+            route = trips.get(trip)
+            if not route:
+                continue
+            arr, dep = parse_hms(row["arrival_time"]), parse_hms(row["departure_time"])
+            if arr is not None:
+                if trip not in first_dep or arr < first_dep[trip]:
+                    first_dep[trip] = arr
+                if trip not in duration:
+                    duration[trip] = arr
+            if dep is not None:
+                if trip not in first_dep or dep < first_dep[trip]:
+                    first_dep[trip] = dep
+                duration[trip] = dep
+            stop_set.setdefault(route, set()).add(row["stop_id"])
 
-    rows = []
-    for route_id, info in routes.items():
-        trip_ids = route_trips.get(route_id, [])
+    out: dict[str, dict] = {}
+    for canonical, info in raw_routes.items():
+        trip_ids = route_trips.get(canonical, [])
         if not trip_ids:
             continue
         starts = sorted(first_dep[t] for t in trip_ids if t in first_dep)
@@ -308,23 +310,59 @@ def route_stats(spark: SparkSession) -> None:
             for t in trip_ids
             if t in duration and t in first_dep and duration[t] >= first_dep[t]
         ]
-        rows.append(
-            {
-                "route_id": route_id,
-                "route_short_name": info.get("route_short_name"),
-                "route_long_name": info.get("route_long_name"),
-                "route_type": int(info["route_type"]) if info.get("route_type") else None,
-                "trips_total": len(trip_ids),
-                "median_headway_min": statistics.median(heads) / 60 if heads else None,
-                "median_scheduled_duration_min": statistics.median(durs) / 60 if durs else None,
-                "n_stops": len(stop_set.get(route_id, set())),
-            }
-        )
+        out[canonical] = {
+            "route_id": canonical,
+            "route_short_name": info.get("route_short_name") or canonical,
+            "route_long_name": (info.get("route_long_name") or "").strip() or (info.get("route_short_name") or canonical),
+            "route_type": int(info["route_type"]) if info.get("route_type") else 3,
+            "trips_total": len(trip_ids),
+            "median_headway_min": float(statistics.median(heads) / 60.0) if heads else 15.0,
+            "median_scheduled_duration_min": float(statistics.median(durs) / 60.0) if durs else 45.0,
+            "n_stops": len(stop_set.get(canonical, set())),
+        }
+    return out
 
-    df = spark.createDataFrame(rows)
+
+def route_stats(spark: SparkSession) -> None:
+    global _GTFS_STATE
+    if _GTFS_STATE == "loaded":
+        return
+    if _GTFS_STATE == "missing":
+        _route_stats_from_staging(spark)
+        return
+
+    if os.environ.get("REFRESH_ROUTE_STATS", "").strip().lower() not in ("1", "true", "yes"):
+        try:
+            url = f"jdbc:postgresql://{PG_HOST}:{PG_PORT}/wmata"
+            props = {"user": PG_USER, "password": PG_PASSWORD, "driver": "org.postgresql.Driver"}
+            existing = spark.read.jdbc(url, "(SELECT count(*) AS c FROM public.route_stats) t", properties=props).collect()[0]["c"]
+            if int(existing or 0) >= 300:
+                _GTFS_STATE = "loaded"
+                print(f"silver route_stats cached ({existing} routes present); skipping GTFS zip parse", flush=True)
+                return
+        except Exception as exc:  # noqa: BLE001
+            print(f"INFO route_stats cache check skipped ({exc})", flush=True)
+
+    client = s3()
+    merged: dict[str, dict] = {}
+    for key in GTFS_ZIPS:
+        try:
+            body = client.get_object(Bucket="wmata", Key=key)["Body"].read()
+        except Exception as exc:  # noqa: BLE001
+            print(f"INFO GTFS zip skipped ({key}: {exc})", flush=True)
+            continue
+        merged.update(_parse_gtfs_zip_routes(body))
+
+    if not merged:
+        print("WARN No GTFS zip available; deriving route_stats from staging snapshots", flush=True)
+        _GTFS_STATE = "missing"
+        _route_stats_from_staging(spark)
+        return
+
+    df = spark.createDataFrame(list(merged.values()))
     write_jdbc(df, "wmata", "public.route_stats_staging")
     _GTFS_STATE = "loaded"
-    print(f"silver route_stats_staging rows={len(rows):,}", flush=True)
+    print(f"silver route_stats_staging rows={len(merged):,}", flush=True)
 
 
 def silver_ddot(spark: SparkSession, keys: list[str]) -> None:

@@ -15,6 +15,7 @@ import hmac
 import json
 import os
 import secrets
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -171,6 +172,9 @@ def _build_default_accounts() -> dict[str, UserAccount]:
 _ACCOUNTS: dict[str, UserAccount] = _build_default_accounts()
 _AUDIT_LOG: deque[dict[str, Any]] = deque(maxlen=200)
 _FAILED_ATTEMPTS: dict[str, list[float]] = {}
+_REVOCATION_LOCK = threading.Lock()
+_REVOKED_TOKENS: dict[str, float] = {}
+_MAX_REVOKED_TOKENS = 4096
 _RATE_LIMIT_WINDOW_SEC = 300.0
 _RATE_LIMIT_MAX_FAILURES = 12  # per client IP + identifier
 _IP_RATE_LIMIT_MAX_FAILURES = 40  # per client IP, stops username spraying
@@ -300,6 +304,7 @@ def create_session_token(account: UserAccount, ttl_seconds: int = SESSION_TTL_SE
     now = int(time.time())
     header = {"alg": "HS256", "typ": "JWT"}
     payload = {
+        "jti": secrets.token_hex(16),
         "sub": account.user_id,
         "username": account.username,
         "email": account.email,
@@ -314,7 +319,30 @@ def create_session_token(account: UserAccount, ttl_seconds: int = SESSION_TTL_SE
     return f"{h_b64}.{p_b64}.{_b64url_encode(sig)}"
 
 
-def verify_session_token(token: str) -> UserAccount | None:
+def _prune_revoked_locked(now: float) -> None:
+    expired = [jti for jti, exp_ts in _REVOKED_TOKENS.items() if exp_ts <= now]
+    for jti in expired:
+        _REVOKED_TOKENS.pop(jti, None)
+    while len(_REVOKED_TOKENS) >= _MAX_REVOKED_TOKENS:
+        oldest_jti = min(_REVOKED_TOKENS, key=_REVOKED_TOKENS.__getitem__)
+        _REVOKED_TOKENS.pop(oldest_jti, None)
+
+
+def is_token_revoked(jti: str) -> bool:
+    if not jti:
+        return False
+    now = time.time()
+    with _REVOCATION_LOCK:
+        exp_ts = _REVOKED_TOKENS.get(jti)
+        if exp_ts is None:
+            return False
+        if exp_ts <= now:
+            _REVOKED_TOKENS.pop(jti, None)
+            return False
+        return True
+
+
+def _decode_verified_payload(token: str) -> dict[str, Any] | None:
     if not token or token.count(".") != 2:
         return None
     h_b64, p_b64, s_b64 = token.split(".", 2)
@@ -330,6 +358,39 @@ def verify_session_token(token: str) -> UserAccount | None:
         return None
     exp = payload.get("exp")
     if not isinstance(exp, (int, float)) or time.time() > float(exp):
+        return None
+    return payload
+
+
+def revoke_session_token(token: str | None) -> bool:
+    """Revoke a signed session token by recording its jti until expiry."""
+    if not token:
+        return False
+    payload = _decode_verified_payload(token)
+    if payload is None:
+        return False
+    jti = str(payload.get("jti") or "")
+    if not jti:
+        return False
+    now = time.time()
+    exp_ts = float(payload["exp"])
+    with _REVOCATION_LOCK:
+        _prune_revoked_locked(now)
+        _REVOKED_TOKENS[jti] = exp_ts
+    return True
+
+
+def revoke_request_token(request: Request) -> bool:
+    """Revoke whichever valid session token (Bearer or cookie) came with request."""
+    return revoke_session_token(_extract_token(request))
+
+
+def verify_session_token(token: str) -> UserAccount | None:
+    payload = _decode_verified_payload(token)
+    if payload is None:
+        return None
+    jti = str(payload.get("jti") or "")
+    if jti and is_token_revoked(jti):
         return None
     sub = str(payload.get("sub") or "")
     return _ACCOUNTS.get(sub)

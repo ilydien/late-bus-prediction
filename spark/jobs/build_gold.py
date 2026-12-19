@@ -257,8 +257,10 @@ def main() -> None:
         on_time.alias("on_time_pct"),
         late.alias("late_pct"),
         F.avg("speed_kmh").alias("avg_speed_kmh"),
-    )
+    ).coalesce(4).cache()
+    hourly.count()
     write_gold(hourly, "route_hourly_delay")
+    hourly.unpersist()
 
     daily = agg_base.groupBy("route_id", "service_date").agg(
         F.countDistinct("trip_key").alias("trips"),
@@ -268,8 +270,10 @@ def main() -> None:
         on_time.alias("on_time_pct"),
         late.alias("late_pct"),
         F.avg("speed_kmh").alias("avg_speed_kmh"),
-    )
+    ).coalesce(2).cache()
+    daily.count()
     write_gold(daily, "route_daily_reliability")
+    daily.unpersist()
 
     spark.stop()
 

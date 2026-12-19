@@ -126,14 +126,14 @@ service:"serving-api" job:"security_audit"
 | **Kredensial default** | Tidak ada lagi password yang ter-commit | Rotasi + fail-closed env + halaman login tanpa password; verifikasi password lama → `401` |
 | **Brute force login** | Endpoint login terbuka di loopback | Lockout 12/5 menit per IP+identifier dan 40/5 menit per IP; audit `login_rate_limited`; cookie HttpOnly |
 | **Spoofing `X-Forwarded-For`** | API di belakang tanpa proxy | `AUTH_TRUST_PROXY=false`; lockout memakai IP socket |
-| **Pencurian cookie / XSS** | Dashboard satu origin, tanpa CDN | Cookie HttpOnly + SameSite=lax; token tidak dipakai `localStorage`; CSP belum diterapkan (lihat batasan) |
+| **Pencurian cookie / XSS** | Dashboard satu origin + CDN peta/grafik | Cookie HttpOnly + SameSite=lax; token tidak dipakai `localStorage`; header `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, `Cross-Origin-Opener-Policy`, dan `Content-Security-Policy` (`frame-ancestors 'none'`) diterapkan lewat middleware |
 | **CSRF** | Aksi tulis berupa `POST`/`DELETE` | SameSite=lax memblokir cookie pada cross-site POST; CORS dibatasi ke origin lokal |
 | **Enumerasi akun** | Login membedakan pesan hanya secara umum | Pesan `Invalid credentials` seragam + hash dummy untuk menyamakan waktu respons |
 | **Kebocoran hash** | `/v1/admin/users` | Hanya `to_public_dict()`; test memastikan tidak ada `password_hash` |
 | **Socket Docker di-mount** (`dagster-user-code`, `vector`) | Dibutuhkan untuk launch Spark/ML dan baca log | Mount `:ro` pada `vector`, port loopback, tidak boleh diekspos ke internet |
 | **Traffic internal tanpa TLS** (`nats`, `postgres`, `seaweedfs`) | Bridge network terisolasi | Produksi wajib TLS (reverse proxy + TLS Postgres/NATS) |
 | **Static dev credentials di `s3.json`** | Memudahkan bootstrap lokal | Rotasi via env/Vault sebelum staging/produksi |
-| **Logout tidak mencabut token** | JWT stateless | Cookie dihapus; token curian tetap valid sampai `exp` (≤ 12 jam). Revocation list adalah pengembangan berikutnya |
+| **Logout mencabut token JWT** | JWT `jti` + in-memory revocation list | `/v1/auth/logout` menghapus cookie **dan** mencabut `jti` di server (`serving/api/auth.py`), sehingga replay cookie/Bearer lama langsung ditolak `401` sampai restart API |
 
 ---
 
@@ -168,8 +168,10 @@ curl -s -D - -o /dev/null -X POST http://127.0.0.1:18000/v1/auth/login \
 Test otomatis terkait: `tests/test_serving_api.py::ServingApiTest`
 (`test_login_lockout_after_repeated_failures`,
 `test_auth_module_fails_closed_without_secrets`,
-`test_non_admin_rbac_allows_transit_blocks_ops_and_admin`) dan
-`SecurityRbacTest` untuk matriks API key.
+`test_non_admin_rbac_allows_transit_blocks_ops_and_admin`),
+`SecurityRbacTest` untuk matriks API key, serta
+`test_security_response_headers_and_csp` &
+`test_jwt_jti_revocation_blocks_token_and_cookie_replay_after_logout`.
 
 ---
 
@@ -177,9 +179,12 @@ Test otomatis terkait: `tests/test_serving_api.py::ServingApiTest`
 
 - Tidak ada TLS pada host demo (semua port loopback). Produksi perlu reverse
   proxy TLS dan `AUTH_COOKIE_SECURE=true`.
-- JWT stateless: logout menghapus cookie, tetapi tidak mencabut token di server.
-- Counter lockout disimpan di memori proses; restart `serving-api` mengosongkannya.
+- Revocation list `jti` & counter lockout disimpan di memori proses (tidak
+  dibagikan antar-worker / reset saat `serving-api` direstart); `Cache-Control: no-store`
+  diterapkan di rute `/v1/*`.
 - Belum ada MFA, rotasi password terjadwal, atau manajemen user dinamis (akun
   berasal dari env).
-- Content-Security-Policy belum diterapkan; mitigasi XSS saat ini bertumpu pada
-  cookie HttpOnly dan sanitasi `escapeHtml()` untuk nilai dinamis di dashboard.
+- `Content-Security-Policy` masih mempertahankan `'unsafe-inline'` pada
+  `script-src`/`style-src` agar handler DOM & peta Leaflet pada UI statis tetap
+  kompatibel; sanitasi `escapeHtml()` tetap menjadi pertahanan utama markup
+  dinamis.

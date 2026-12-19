@@ -144,7 +144,7 @@ The infrastructure database (`postgres-infra`) is separate and remains a single 
 │   ├── recovery_runbook.md     # backup/restore + failover drill timeline
 │   ├── benchmark.md            # F-19 results & bottleneck analysis
 │   └── runbooks/alerts.md      # alert A..E troubleshooting
-├── tests/                      # 76 unit tests (pytest)
+├── tests/                      # 94 host unit tests + LightGBM helpers (pytest)
 └── storage/                    # gitignored; created at runtime
 ```
 
@@ -305,28 +305,29 @@ Master UI: <http://localhost:8082> · Worker UI: <http://localhost:8083>.
 
 ### Trino
 
-Single-node Trino (`trinodb/trino:484`) with one catalog per Postgres database:
+Single-node Trino (`trinodb/trino:484`) with one PostgreSQL catalog per database **plus** an S3 Parquet catalog (`lake_parquet`) backed by Hive FileMetastore:
 
 | Catalog | Connector target |
 |---------|------------------|
-| `silver_wmata` | `haproxy:5435/wmata` |
-| `silver_traffic` | `haproxy:5435/traffic` |
-| `gold_wmata` | `haproxy:5436/wmata` |
-| `gold_traffic` | `haproxy:5436/traffic` |
+| `silver_wmata` | `haproxy:5435/wmata` (PostgreSQL) |
+| `silver_traffic` | `haproxy:5435/traffic` (PostgreSQL) |
+| `gold_wmata` | `haproxy:5436/wmata` (PostgreSQL) |
+| `gold_traffic` | `haproxy:5436/traffic` (PostgreSQL) |
+| `lake_parquet` | `s3a://wmata/gold_parquet_latest/` (`hive` FileMetastore + native S3) |
 
-Catalog files use `${ENV:POSTGRES_*_USER}` / `${ENV:POSTGRES_*_PASSWORD}` substitution. They point at the HAProxy read-only frontends, which round-robin both Spock nodes; Trino is meant for ad-hoc SQL and cross-database checks.
+Catalog files use `${ENV:...}` substitution. PostgreSQL catalogs point at the HAProxy read-only frontends, which round-robin both Spock nodes; `lake_parquet.gold.*` reads the latest Snappy Parquet snapshots exported from Gold in SeaweedFS (`configs/trino/init_lake_parquet.sql`) and supports cross-catalog SQL joins against `gold_wmata.public.*`.
 
 ```bash
 # Interactive CLI
 docker compose -f compose.dev.yaml --profile dev exec trino \
-  trino --catalog silver_wmata --schema public
+  trino --catalog lake_parquet --schema gold
 
 # SHOW CATALOGS;
-# SHOW TABLES FROM silver_wmata.public;
-# SELECT * FROM gold_wmata.public.<table> LIMIT 10;
+# SHOW TABLES FROM lake_parquet.gold;
+# SELECT * FROM lake_parquet.gold.route_daily_reliability LIMIT 10;
 ```
 
-Trino UI: <http://localhost:8080>. Bronze (SeaweedFS) is **not** exposed as a Trino catalog; querying it would require an Iceberg/Hive catalog and a metastore.
+Trino UI: <http://localhost:8080>. Raw Bronze JSONL/CSV files remain unindexed in SeaweedFS; Gold analytical tables are exposed to Trino via `lake_parquet.gold.*`.
 
 ---
 
@@ -358,8 +359,10 @@ Authentication & RBAC (`F-16`) has two paths that resolve to the same
 
 `serving-api` refuses to start without `AUTH_SECRET_KEY` (≥ 32 chars) and both
 passwords (≥ 12 chars); there is no built-in credential. Login is rate-limited
-(12 failures / 5 min per IP+account, 40 / 5 min per IP → `429`), and every
-`401`/`403`/login event is audited and visible at `/v1/admin/audit`.
+(12 failures / 5 min per IP+account, 40 / 5 min per IP → `429`), HTTP security
+headers + CSP (`frame-ancestors 'none'`) are enforced across responses, `/v1/auth/logout`
+revokes JWT `jti` tokens server-side (`401` on replay), and every
+`401`/`403`/login/logout event is audited at `/v1/admin/audit`.
 
 ---
 
@@ -422,7 +425,7 @@ batch merge ≈11.600 rows/s, and a 22× speed-up from reusing the SparkSession.
 | Messaging | NATS `2.15.2-alpine3.22` with JetStream |
 | CDC | Debezium Server `3.0.0.Final` |
 | Batch compute | Apache Spark `4.3.0` (standalone master + worker) |
-| Federated SQL | Trino `484` (one catalog per Postgres database) |
+| Federated SQL | Trino `484` (4 Postgres catalogs + `lake_parquet` S3 Parquet catalog) |
 | ML tracking | MLflow `3.14.0` (Postgres backend, SeaweedFS artifacts) |
 | Metrics | VictoriaMetrics |
 | Logs | VictoriaLogs + Vector |
@@ -532,7 +535,7 @@ docker compose -f compose.dev.yaml --profile dev run --rm spark-submit \
 
 ### 7. Dagster
 
-Open <http://localhost:3000>. `dagster/definitions.py` currently registers four IO managers and **no assets or schedules**.
+Open <http://localhost:3000>. `dagster/definitions.py` registers **7 assets, 5 jobs, and 5 schedules** (`parquet_export_schedule` and `data_quality_audit_schedule` `RUNNING`; `weekly_retrain`, `batch_inference`, and `batch_ingest` intentionally `STOPPED`).
 
 ---
 
@@ -585,7 +588,7 @@ All host ports bind to `${HOST_IP:-127.0.0.1}`.
 | `configs/dagster/workspace.yaml` | gRPC user-code location |
 | `configs/vector/vector.yaml` | Container log collection |
 | `configs/mlflow/Containerfile` | MLflow image with Postgres + S3 drivers |
-| `configs/trino/*` | Trino config + one Postgres catalog per database |
+| `configs/trino/*` | Trino config + 4 Postgres catalogs + `lake_parquet` S3 Parquet catalog (`init_lake_parquet.sql`) |
 | `spark/Containerfile` | Spark image with S3A + JDBC jars |
 | `spark/conf/spark-defaults.conf` | S3A endpoint/credentials provider, shuffle |
 | `spark/jobs/*` | Spark jobs (example: `bronze_check.py`) |
@@ -655,11 +658,11 @@ Step 3 requires the AWS CLI (or any S3 client). Deleting the object should also 
 | Spock bidirectional wiring (`spock-wire-silver`, `spock-wire-gold`) | Implemented; validated, all subscriptions `replicating`, idempotent on rerun |
 | HAProxy RW/RO routing and stats | Implemented; both backends per frontend report `UP` |
 | Bucket bootstrap (`seaweedfs-init`) | Implemented; fails if a bucket is missing after creation |
-| Stream bootstrap (`nats-init`) | Implemented; creates the five streams through the JetStream API |
+| Stream bootstrap (`nats-init`) | Implemented; creates the 7 streams (`wmata-bronze`, `traffic-bronze`, `wmata-silver`, `traffic-silver`, `realtime-events`, `wmata-dlq`, `wmata-ml`) through the JetStream API |
 | Bronze webhook bridge | Implemented; create/update/delete validated end to end |
 | NUI context import | Implemented; five connections imported |
 | Spark standalone cluster (`spark-master`, `spark-worker`, `spark-submit`) | Implemented; S3A + JDBC smoke test passes |
-| Trino catalogs over silver/gold Postgres | Implemented; four catalogs verified |
+| Trino catalogs over silver/gold Postgres & Parquet | Implemented; 5 catalogs verified (`silver_*`, `gold_*`, plus `lake_parquet` S3 Parquet) |
 | Silver CDC configuration | Implemented; change event validated on a probe table |
 | dbt models | dbt is used for connectivity/validation (`sources.yml`); transformations run in Spark + SQL DDL because Spock needs explicit primary keys and staging/upsert control |
 | NATS -> silver consumer | Implemented as a long-running service; Spark writes staging, then an idempotent upsert merges silver. See [docs/silver-consumer.md](docs/silver-consumer.md) |
@@ -667,13 +670,13 @@ Step 3 requires the AWS CLI (or any S3 client). Deleting the object should also 
 | Parquet analytical storage | Implemented: versioned Parquet snapshots, daily 03:30 ET schedule, retention 7, manifest, replay; see [docs/parquet_storage.md](docs/parquet_storage.md) |
 | Serving SQL/API | Implemented: `gold/ddl/007_serving.sql`, FastAPI `serving/api`, 20+ read-only endpoints; see [docs/serving_api.md](docs/serving_api.md) |
 | Batch inference | Implemented: `ml/batch_inference.py`, Dagster `batch_inference`, `model_predictions.status/error/inference_run_id`; v3 inference verified |
-| Tests | 76 pytest cases (API, RBAC, consumer, quality, quarantine, run-log, observability); `pytest tests/ --ignore=tests/test_train_helpers.py` |
-| Data quality automation | GX staging gate + daily 05:00 ET `data_quality_audit`; 32 custom checks; **row-level quarantine** to `public.data_quality_quarantine`; see [docs/data_quality.md](docs/data_quality.md) |
+| Tests | `94 passed, 1 skipped` on host via plain `pytest` (`pyproject.toml` `pythonpath = [".", "ml", "serving/api"]`), plus 35 tests / **54% coverage** in `wmata-ml` |
+| Data quality automation | GX staging gate + daily 05:00 ET `data_quality_audit`; 32 custom checks (`31 pass, 1 warn, 0 fail, 0 skipped` after DDOT+GTFS activation); **row-level quarantine** to `public.data_quality_quarantine`; see [docs/data_quality.md](docs/data_quality.md) |
 | Batch contract, quality gate, lineage | Implemented: `docs/batch_contract.md`, custom checks + Great Expectations staging gate, `public.data_quality_runs`, `public.pipeline_runs`. See [docs/great_expectations.md](docs/great_expectations.md) |
 | Dagster assets, jobs, schedules | 7 assets, 5 jobs, 5 schedules; weekly retrain + batch refresh **STOPPED** until live data volume justifies them |
 | MLflow tracking | Implemented (healthy; Postgres backend, SeaweedFS artifacts) |
-| dlt pipelines | Implemented: 2020 archive ingest + live WMATA and TomTom pollers |
-| ML training / MLflow experiments | Implemented; M2/M3/v3 logged, champion v1, v3 experiment with `route_categories.json`; see [docs/f11_report.md](docs/f11_report.md) |
+| dlt pipelines | Implemented: 2020 archive ingest + live WMATA/TomTom pollers + DDOT/GTFS ingest (`dlt/ingest_ddot.py`) |
+| ML training / MLflow experiments | Implemented; `v2` (`without_ddot`, MAE `2.2733`, `@champion`) vs `v3` (`with_ddot`, MAE `2.2955`, `@challenger`) logged on 2020-01-10 test split against `baseline_persistence`/`baseline_route_hour`; see [docs/f11_report.md](docs/f11_report.md) |
 | Weekly retraining | Implemented in [docs/retraining.md](docs/retraining.md); incremental gold + MLflow promotion gate |
 | Inference service | Implemented: `stream-inference` (event-driven, 30 s fallback) + batch inference; auto-bootstrap `@champion` if registry empty |
 | Dashboard backend / frontend | Implemented: MetroPulse DC (5 pages) served by `serving-api`, SSE live updates |
@@ -708,7 +711,7 @@ Step 3 requires the AWS CLI (or any S3 client). Deleting the object should also 
 - The SeaweedFS master UI on `9333` is not published to the host.
 - The serving API has session + API-key authentication, but NATS, SeaweedFS, and the databases still have no authentication or TLS. This stack is for local development only; production needs TLS and per-service credentials.
 - `monitor`, `inference`, `dashboard-*`, `dlt-*`, and `dbt` run only when invoked explicitly; the `dbt` service is a one-shot task, not a long-running service.
-- Trino has no catalog for bronze; querying SeaweedFS requires an Iceberg/Hive catalog plus a metastore.
+- Trino exposes Gold Parquet snapshots via `lake_parquet` (`s3a://wmata/gold_parquet_latest/`); raw Bronze SeaweedFS JSONL/CSV folders remain uncataloged.
 - The Spark image downloads `hadoop-aws`, `analyticsaccelerator-s3`, the AWS SDK bundle and the JDBC driver from Maven Central at build time, so the first `build` needs network access and is large (the AWS SDK bundle alone is ~686 MB).
 - Spark executors inherit `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` from `spark-worker`; rotating the SeaweedFS keys means recreating the Spark containers.
 - `spark-submit` is a one-shot task (like `dbt`); use `docker compose run --rm` rather than `up`.
@@ -733,8 +736,8 @@ Step 3 requires the AWS CLI (or any S3 client). Deleting the object should also 
 | Login `429 Too many failed login attempts` | Lockout 12 gagal / 5 menit per IP+akun (40 / menit per IP). Tunggu `Retry-After` (300 s) atau restart `serving-api` (counter disimpan di memori). |
 | Dashboard **"Tidak dapat memuat data"** padahal login berhasil | API key untuk skrip/SSE belum diisi: `grep ^API_ .env`; atau buka `http://localhost:18000/?api_key=<API_OPERATOR_KEY>`. |
 | Dashboard kosong tanpa pesan (0 routes, semua `—`) | Halaman lama dari cache. Hard refresh (`Ctrl+Shift+R`); HTML kini dikirim dengan `Cache-Control: no-cache` dan `app.js?v=N` naik tiap rilis. |
-| Preset **2020** kosong | Data arsip hanya `2020-01-06`. Preset memakai `GET /v1/coverage`; jalankan `python3 tools/backfill_bronze.py --limit N` untuk menambah hari arsip. |
-| Data Quality menampilkan `fail` untuk `ddot_*` | DDOT GeoJSON belum di-ingest; check kini berstatus `skipped`. Ingest ke `s3://traffic/ddot/` untuk mengaktifkan. |
+| Preset **2020** kosong | Jalankan `python3 tools/backfill_bronze.py --limit N` untuk menambah hari arsip (5 hari 2020-01-06..10 terisi di cluster aktif). |
+| Data Quality menampilkan `skipped`/`fail` untuk `ddot_*` | Jalankan `dlt/ingest_ddot.py`, `geo/build_route_ddot.py`, dan `build_gold.py --mode full` untuk mengisi `ddot_*` & `route_ddot_features`. |
 | `dead tuples` Gold terus naik | Upsert berkala; jalankan `./tools/maintenance.sh` (VACUUM + audit). |
 | `nats` container restarts or is unhealthy | Use the `-alpine3.22` tag; the scratch image has no shell or `wget` for the healthcheck. |
 | SeaweedFS healthcheck fails | `-ip.bind=0.0.0.0` must be set so `127.0.0.1:9333` responds inside the container. |

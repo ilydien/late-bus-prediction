@@ -20,6 +20,7 @@ GOLD_USER = os.environ.get("POSTGRES_GOLD_USER", "postgres")
 GOLD_PASSWORD = os.environ.get("POSTGRES_GOLD_PASSWORD", "postgres")
 BUCKET = os.environ.get("PARQUET_BUCKET", "wmata")
 PREFIX = os.environ.get("PARQUET_PREFIX", "gold_parquet")
+LATEST_PREFIX = os.environ.get("PARQUET_LATEST_PREFIX", "gold_parquet_latest")
 
 GOLD_URL = f"jdbc:postgresql://{GOLD_HOST}:{GOLD_PORT}/{GOLD_DB}"
 PROPS = {
@@ -38,33 +39,41 @@ TABLES = {
 }
 
 
+def _write_parquet(df, path: str, partition: str | None) -> None:
+    writer = df.write.mode("overwrite").option("compression", "snappy")
+    if partition and partition in df.columns:
+        writer = writer.partitionBy(partition)
+    writer.parquet(path)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--run-id", required=True)
     ap.add_argument("--tables", default=",".join(TABLES))
+    ap.add_argument("--latest-prefix", default=LATEST_PREFIX)
     args = ap.parse_args()
 
     spark = (
         SparkSession.builder.appName("wmata-gold-parquet-export")
         .config("spark.sql.shuffle.partitions", "8")
-        .config("spark.sql.sources.partitionOverwriteMode", "dynamic")
+        .config("spark.sql.sources.partitionOverwriteMode", "static")
         .getOrCreate()
     )
     spark.sparkContext.setLogLevel("WARN")
 
     selected = [t.strip() for t in args.tables.split(",") if t.strip()]
+    latest_prefix = args.latest_prefix.strip().strip("/")
     for table in selected:
         partition = TABLES.get(table)
         df = spark.read.jdbc(GOLD_URL, f"public.{table}", properties=PROPS)
         path = f"s3a://{BUCKET}/{PREFIX}/{table}/version={args.run_id}/"
-        writer = (
-            df.write.mode("overwrite")
-            .option("compression", "snappy")
-        )
-        if partition and partition in df.columns:
-            writer = writer.partitionBy(partition)
-        writer.parquet(path)
-        print(f"EXPORTED {table} rows={df.count()} path={path}", flush=True)
+        _write_parquet(df, path, partition)
+        row_count = df.count()
+        if latest_prefix:
+            latest_path = f"s3a://{BUCKET}/{latest_prefix}/{table}/"
+            snap_df = spark.read.parquet(path)
+            _write_parquet(snap_df, latest_path, partition)
+        print(f"EXPORTED {table} rows={row_count} path={path}", flush=True)
 
     spark.stop()
 

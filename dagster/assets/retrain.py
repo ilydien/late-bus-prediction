@@ -249,7 +249,17 @@ def gold_trip_delay_features(context: AssetExecutionContext) -> MaterializeResul
         _run(
             context,
             SPARK_IMAGE,
-            ["--driver-memory", "2g", "/opt/spark/jobs/build_gold.py", "--mode", mode],
+            [
+                "--driver-memory",
+                "1g",
+                "--total-executor-cores",
+                "1",
+                "--conf",
+                "spark.executor.memory=800m",
+                "/opt/spark/jobs/build_gold.py",
+                "--mode",
+                mode,
+            ],
             PG_ENV,
             entrypoint="/opt/spark/bin/spark-submit",
         )
