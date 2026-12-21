@@ -1,8 +1,8 @@
 {
-  "run_id": "48b49d4c-787a-423a-8ac5-e5e8d356c341",
-  "dataset": "gold",
-  "table": "trip_delay_features",
+  "run_id": "51131af1-e7ac-4348-9483-7fa132bbac19",
+  "dataset": "staging",
+  "table": "trip_delay_features_staging",
   "success": true,
-  "generated_at": "2026-12-19T04:20:29.503273+00:00",
-  "checkpoint": "gold_trip_delay_checkpoint"
+  "generated_at": "2026-12-20T14:50:35.704598+00:00",
+  "checkpoint": "staging_trip_delay_checkpoint"
 }

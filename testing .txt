@@ -1,0 +1,168 @@
+cd /media/fatih/Data1/KULIAH/KULIAH/sains-data/smt5/dab/projek_dabd/late-bus-prediction
+dc() { docker compose -f compose.dev.yaml --profile dev "$@"; }
+export VW=$(grep ^API_VIEWER_KEY .env | cut -d= -f2)
+
+
+F-01 : 
+echo "Jumlah service di compose: $(dc config --services | wc -l)"
+dc ps --format "table {{.Service}}\t{{.Status}}\t{{.Ports}}"
+echo; echo "== Volume =="; docker volume ls --filter name=wmata-lateness --format "{{.Name}}"
+echo; echo "Healthy: $(dc ps --format '{{.Status}}' | grep -c healthy)"
+
+F-02 : 
+dc logs --tail=6 dlt
+dc exec -T spock-silver-1 psql -U postgres -d wmata -c "SELECT service_date, count(*) FROM public.bus_trip_snapshot WHERE service_date < '2020-02-10' GROUP BY 1 ORDER BY 1;"
+
+F-03 : 
+python3 -m venv /tmp/bf && /tmp/bf/bin/pip install -q nats-py boto3      # sekali saja
+Q="SELECT count(*) FROM public.bus_trip_snapshot;"
+dc exec -T spock-silver-1 psql -U postgres -d wmata -Atc "$Q"             # SEBELUM
+/tmp/bf/bin/python tools/backfill_bronze.py --limit 1 --since 2020-01-06 --until 2020-01-06
+sleep 40; dc exec -T spock-silver-1 psql -U postgres -d wmata -Atc "$Q"   # SESUDAH 1
+/tmp/bf/bin/python tools/backfill_bronze.py --limit 1 --since 2020-01-06 --until 2020-01-06
+sleep 40; dc exec -T spock-silver-1 psql -U postgres -d wmata -Atc "$Q"   # SESUDAH 2 (harus sama)
+
+F-04 : 
+1. pesan pending diproses setelah consumer restart
+curl -s "localhost:8222/jsz?consumers=true" | python3 -c "
+import sys,json
+for a in json.load(sys.stdin).get('account_details',[]):
+    for s in a.get('stream_detail',[]):
+        for c in s.get('consumer_detail',[]):
+            print(f\"{s['name']:15} {c['name']:15} pending={c['num_pending']} ack_pending={c['num_ack_pending']} delivered={c['delivered']['stream_seq']}\")"
+
+
+2. mengecek apakah streamingnya berjalan lagi setelah mati. 
+
+cd /media/fatih/Data1/KULIAH/KULIAH/sains-data/smt5/dab/projek_dabd/late-bus-prediction
+dc() { docker compose -f compose.dev.yaml --profile dev "$@"; }
+
+jsz() { curl -s "localhost:8222/jsz?consumers=true" | python3 -c "
+import sys,json
+for a in json.load(sys.stdin).get('account_details',[]):
+    for s in a.get('stream_detail',[]):
+        for c in s.get('consumer_detail',[]):
+            print(f\"  {s['name']:15} {c['name']:15} pending={c['num_pending']:<5} ack_pending={c['num_ack_pending']:<4} delivered={c['delivered']['stream_seq']}\")"; }
+
+echo "$(date -u +%T)Z [1] consumer HIDUP";            jsz
+dc stop consumer >/dev/null; echo "$(date -u +%T)Z consumer dimatikan"
+sleep 180
+echo "$(date -u +%T)Z [2] consumer MATI 3 menit";     jsz
+dc start consumer >/dev/null; echo "$(date -u +%T)Z consumer dinyalakan"
+sleep 120
+echo "$(date -u +%T)Z [3] consumer HIDUP lagi";       jsz
+
+F-07 :
+snapshot parquet 
+curl -s "http://127.0.0.1:8888/buckets/wmata/gold_parquet/_manifest/?limit=10" -H "Accept: application/json" | python3 -c "import sys,json; [print(e['FullPath'].split('/')[-1]) for e in json.load(sys.stdin)['Entries']]"
+
+demo upsert dan evolusi skema
+dc exec -T spock-gold-1 psql -U postgres -d wmata <<'SQL'
+CREATE TEMP TABLE demo_upsert (k text PRIMARY KEY, v int);
+INSERT INTO demo_upsert VALUES ('a',1) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v;
+INSERT INTO demo_upsert VALUES ('a',2) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v;
+SELECT * FROM demo_upsert;                       -- 1 baris, v=2 (upsert, bukan duplikat)
+ALTER TABLE demo_upsert ADD COLUMN catatan text; -- evolusi skema
+SELECT * FROM demo_upsert;
+SQL
+
+
+Trino pada Parquet:
+dc exec -T trino trino --execute "SELECT count(*) FROM lake_parquet.gold.trip_delay_features"
+
+
+F-09: Metadata, ownership, lineage
+dc exec -T spock-gold-1 psql -U postgres -d wmata -c "SELECT job_name, status, started_at::timestamp(0), left(output_datasets::text,60) AS output FROM public.pipeline_runs ORDER BY started_at DESC LIMIT 5;"
+
+cd /media/fatih/Data1/KULIAH/KULIAH/sains-data/smt5/dab/projek_dabd/late-bus-prediction
+python3 -c "
+import json
+d=json.load(open('docs/lineage.json'))['datasets']
+for k,v in d.items():
+    print(f\"[{v['layer']:6}] {k}\")
+    for t in v.get('downstream',[]): print(f\"           └─> {t}\")"
+
+F-14: Metrics dan structured log
+echo "=== 10 target scrape ==="
+curl -s http://127.0.0.1:8428/api/v1/targets | python3 -c "
+import sys,json
+d=json.load(sys.stdin)['data']['activeTargets']
+print('target aktif:',len(d),' up:',sum(t['health']=='up' for t in d))
+for t in d: print(f\"  {t['labels'].get('job','?'):22} {t['health']}\")"
+echo; echo "=== log JSON terstruktur (VictoriaLogs) ==="
+curl -s "http://127.0.0.1:9428/select/logsql/query" \
+  --data-urlencode 'query=service:"stream-inference" | fields _time, level, service, run_id | limit 3'
+
+
+F-15: Tiga alert end-to-end (termasuk timeline trigger → delivery → clear)
+
+F-15.1 daftar aturan 
+curl -s http://127.0.0.1:8880/api/v1/rules | python3 -c "
+import sys,json
+n=0
+for g in json.load(sys.stdin)['data']['groups']:
+    for r in g['rules']:
+        n+=1; print(f\"{r['name']:26} {r.get('state','?'):9} {r.get('health','?')}\")
+print('total aturan:',n)"
+
+
+F.15.2 : timeline
+dc() { docker compose -f compose.dev.yaml --profile dev "$@"; }
+ts() { date -u +"%H:%M:%SZ"; }
+state() { curl -s http://127.0.0.1:8880/api/v1/alerts | python3 -c "
+import sys,json
+a=[x for x in json.load(sys.stdin)['data']['alerts'] if x['name']=='ServiceDown' and x['state']=='firing']
+print('firing' if a else 'ok')"; }
+wait_for() { local t=0; until [ "$(state)" = "$1" ]; do sleep 2; t=$((t+2)); if [ $t -ge $2 ]; then return 1; fi; done; return 0; }
+
+(
+  trap 'dc start seaweedfs-bridge >/dev/null 2>&1' EXIT INT
+  t0=$(date +%s); echo "$(ts)  T0  stop seaweedfs-bridge (trigger)"; dc stop seaweedfs-bridge >/dev/null
+  wait_for firing 300 || { echo "TIMEOUT menunggu FIRING"; exit 1; }
+  t1=$(date +%s); echo "$(ts)  T1  ServiceDown FIRING  (+$((t1-t0)) detik dari T0)  -> cek Telegram"
+  t2=$(date +%s); echo "$(ts)  T2  start seaweedfs-bridge (recovery)"; dc start seaweedfs-bridge >/dev/null
+  wait_for ok 300 || { echo "TIMEOUT menunggu RESOLVED"; exit 1; }
+  t3=$(date +%s); echo "$(ts)  T3  ServiceDown RESOLVED (+$((t3-t2)) detik dari T2)  -> cek Telegram"
+)
+
+
+F-16: Keamanan dan audit
+B=http://localhost:18000
+export VW=$(grep ^API_VIEWER_KEY .env | cut -d= -f2); export AD=$(grep ^API_ADMIN_KEY .env | cut -d= -f2)
+curl -s -o /dev/null -w "tanpa kredensial    -> %{http_code} (harap 401)\n" $B/v1/freshness
+curl -s -o /dev/null -w "viewer -> ops       -> %{http_code} (harap 403)\n" -H "X-API-Key: $VW" $B/v1/ops/overview
+curl -s -o /dev/null -w "viewer -> data      -> %{http_code} (harap 200)\n" -H "X-API-Key: $VW" $B/v1/freshness
+curl -s -o /dev/null -w "admin  -> audit     -> %{http_code} (harap 200)\n" -H "X-API-Key: $AD" $B/v1/admin/audit
+echo; curl -sI $B/ | grep -iE "content-security-policy|x-frame-options|x-content-type|referrer-policy" | cut -c1-110
+echo; grep -c "" .gitignore >/dev/null; git check-ignore -v .env     # bukti secret hanya di .env dan tidak ter-commit
+
+
+F-17: Backup dan restore
+./tools/backup.sh /tmp/wmata-backups/ppt
+ls /tmp/wmata-backups/ppt
+cat /tmp/wmata-backups/ppt/SHA256SUMS | head -8
+./tools/restore.sh /tmp/wmata-backups/ppt --verify-only
+
+1.membuat cadangan seluruh state penting platform ke folder /tmp/wmata-backups/ppt
+2. Menampilkan isi folder cadangan (db, s3, state, config, SHA256SUMS, manifest.json). Ini untuk bukti bahwa cadangannya benar-benar terbentuk.
+3. Menampilkan 8 baris pertama daftar checksum.
+4. Opsi --verify-only berarti hanya memeriksa, tidak memulihkan apa pun. Skrip menghitung ulang hash setiap berkas lalu membandingkannya dengan SHA256SUMS
+
+
+F-18: Tes dan reproducibility
+pytest -q
+
+
+F-19: Profiling dan trade-off
+column -s, -t < <(cut -d, -f1,3,4,5,10,11,12,13 docs/benchmark_results.csv) | cut -c1-170
+echo; sed -n 62,75p docs/benchmark.md
+
+
+F-20: Demo dan laporan
+ls -1 docs/demo_script.md docs/evidence_matrix.md docs/team_contributions.md docs/slides/deck_progress.pptx docs/slides/deck_progress.pdf
+grep -c "^| \*\*F-" docs/evidence_matrix.md          # jumlah baris requirement (20)
+
+
+
+Untuk pengecekan apakah prediksinya sesuai : 
+dc exec -T spock-gold-1 psql -U postgres -d wmata -c "SELECT trip_key, predicted_at, round(predicted_delay_min::numeric,1) AS prediksi, round(actual_delay_min::numeric,1) AS aktual, predicted_late, actual_late FROM public.model_predictions WHERE actual_delay_min IS NOT NULL AND actual_late=1 ORDER BY predicted_at DESC LIMIT 100;"

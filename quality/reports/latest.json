@@ -1,6 +1,6 @@
 {
-  "run_id": "5070c973-8491-48a6-b63e-c17f053b66ef",
-  "generated_at": "2026-12-19T05:41:56.909899+00:00",
+  "run_id": "381f198c-3c66-464b-9246-51663ba36406",
+  "generated_at": "2026-12-20T16:27:17.023394+00:00",
   "layer": "all",
   "summary": {
     "overall": "warn",
@@ -17,7 +17,7 @@
       "check_name": "row_count",
       "status": "pass",
       "severity": "critical",
-      "observed": 3148651.0,
+      "observed": 3201623.0,
       "threshold": 1.0,
       "details": {}
     },
@@ -77,10 +77,10 @@
       "check_name": "freshness_hours",
       "status": "pass",
       "severity": "warning",
-      "observed": 0.008819637777777778,
+      "observed": 0.021822896388888888,
       "threshold": 48.0,
       "details": {
-        "max_snapshot_ts": "2026-12-19T05:41:20+00:00"
+        "max_snapshot_ts": "2026-12-20T16:25:57+00:00"
       }
     },
     {
@@ -182,7 +182,7 @@
       "check_name": "row_count",
       "status": "pass",
       "severity": "critical",
-      "observed": 444637.0,
+      "observed": 490319.0,
       "threshold": 1.0,
       "details": {}
     },
@@ -226,7 +226,7 @@
       "threshold": 0.02,
       "details": {
         "null_rows": 0,
-        "total_rows": 444637
+        "total_rows": 490319
       }
     },
     {
@@ -239,7 +239,7 @@
       "threshold": 0.02,
       "details": {
         "null_rows": 0,
-        "total_rows": 444637
+        "total_rows": 490319
       }
     },
     {
@@ -248,11 +248,11 @@
       "check_name": "null_speed_kmh_ratio",
       "status": "warn",
       "severity": "warning",
-      "observed": 0.02887074175113632,
+      "observed": 0.027571846083876007,
       "threshold": 0.02,
       "details": {
-        "null_rows": 12837,
-        "total_rows": 444637
+        "null_rows": 13519,
+        "total_rows": 490319
       }
     },
     {
@@ -261,11 +261,11 @@
       "check_name": "null_progress_pct_ratio",
       "status": "pass",
       "severity": "warning",
-      "observed": 0.011937827936046707,
+      "observed": 0.01106830451196058,
       "threshold": 0.02,
       "details": {
-        "null_rows": 5308,
-        "total_rows": 444637
+        "null_rows": 5427,
+        "total_rows": 490319
       }
     },
     {
@@ -274,7 +274,7 @@
       "check_name": "row_count",
       "status": "pass",
       "severity": "critical",
-      "observed": 18711.0,
+      "observed": 19023.0,
       "threshold": 1.0,
       "details": {}
     },
@@ -294,7 +294,7 @@
       "check_name": "row_count",
       "status": "pass",
       "severity": "critical",
-      "observed": 1919.0,
+      "observed": 2023.0,
       "threshold": 1.0,
       "details": {}
     },
@@ -314,7 +314,7 @@
       "check_name": "row_count",
       "status": "pass",
       "severity": "warning",
-      "observed": 253005.0,
+      "observed": 298437.0,
       "threshold": 1.0,
       "details": {}
     },
@@ -338,7 +338,7 @@
       "threshold": 0.01,
       "details": {
         "error_rows": 0,
-        "total_rows": 253005
+        "total_rows": 298437
       }
     },
     {
