@@ -1,8 +1,8 @@
 {
-  "run_id": "51131af1-e7ac-4348-9483-7fa132bbac19",
+  "run_id": "cfb04f8b-ecff-4a63-a731-7f2d3b2116a6",
   "dataset": "staging",
   "table": "trip_delay_features_staging",
   "success": true,
-  "generated_at": "2026-12-20T14:50:35.704598+00:00",
+  "generated_at": "2026-12-23T02:26:48.767490+00:00",
   "checkpoint": "staging_trip_delay_checkpoint"
 }

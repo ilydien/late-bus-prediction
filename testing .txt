@@ -106,7 +106,13 @@ for g in json.load(sys.stdin)['data']['groups']:
 print('total aturan:',n)"
 
 
-F.15.2 : timeline
+F.15.2
+ngecek firing 
+curl -s http://127.0.0.1:8090/api/monitoring/summary | python3 -m json.tool | grep -A 12 '"host"'
+
+
+
+F.15.3 : timeline
 dc() { docker compose -f compose.dev.yaml --profile dev "$@"; }
 ts() { date -u +"%H:%M:%SZ"; }
 state() { curl -s http://127.0.0.1:8880/api/v1/alerts | python3 -c "
@@ -166,3 +172,9 @@ grep -c "^| \*\*F-" docs/evidence_matrix.md          # jumlah baris requirement 
 
 Untuk pengecekan apakah prediksinya sesuai : 
 dc exec -T spock-gold-1 psql -U postgres -d wmata -c "SELECT trip_key, predicted_at, round(predicted_delay_min::numeric,1) AS prediksi, round(actual_delay_min::numeric,1) AS aktual, predicted_late, actual_late FROM public.model_predictions WHERE actual_delay_min IS NOT NULL AND actual_late=1 ORDER BY predicted_at DESC LIMIT 100;"
+
+
+failover : 
+cd /media/fatih/Data1/KULIAH/KULIAH/sains-data/smt5/dab/projek_dabd/late-bus-prediction
+./tools/proof_drills.sh status
+./tools/proof_drills.sh failover
