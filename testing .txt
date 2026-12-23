@@ -132,6 +132,42 @@ wait_for() { local t=0; until [ "$(state)" = "$1" ]; do sleep 2; t=$((t+2)); if 
 )
 
 
+F.15.4 : 
+dc() { docker compose -f compose.dev.yaml --profile dev "$@"; }
+ts() { date -u +"%H:%M:%SZ"; }
+dlq_state() {
+  curl -s http://127.0.0.1:8880/api/v1/alerts | python3 -c "
+import sys, json
+a = [x for x in json.load(sys.stdin)['data']['alerts'] if x['name'] == 'DlqMessagesPresent' and x['state'] == 'firing']
+print('firing' if a else 'ok')"
+}
+
+(
+  t0=$(date +%s)
+  echo "$(ts)  T0  Publish JSON rusak ke wmata.realtime.bronze_data"
+  dc run --rm --entrypoint nats nats-init -s nats:4222 \
+    pub wmata.realtime.bronze_data '{ "bad-json-payload"' >/dev/null 2>&1
+
+  # Tunggu consumer memindahkan ke wmata-dlq + scrape VM (15s) + eval vmalert (15s)
+  t=0
+  until [ "$(dlq_state)" = "firing" ]; do
+    sleep 2
+    t=$((t+2))
+    if [ $t -ge 120 ]; then
+      echo "TIMEOUT menunggu DlqMessagesPresent FIRING"
+      exit 1
+    fi
+  done
+
+  t1=$(date +%s)
+  echo "$(ts)  T1  DlqMessagesPresent FIRING (+$((t1-t0)) detik dari T0) -> cek Telegram"
+
+  echo "     Purge wmata-dlq agar stack kembali sehat..."
+  dc run --rm --entrypoint nats nats-init -s nats:4222 stream purge wmata-dlq -f >/dev/null 2>&1
+)
+
+
+
 F-16: Keamanan dan audit
 B=http://localhost:18000
 export VW=$(grep ^API_VIEWER_KEY .env | cut -d= -f2); export AD=$(grep ^API_ADMIN_KEY .env | cut -d= -f2)
@@ -178,3 +214,127 @@ failover :
 cd /media/fatih/Data1/KULIAH/KULIAH/sains-data/smt5/dab/projek_dabd/late-bus-prediction
 ./tools/proof_drills.sh status
 ./tools/proof_drills.sh failover
+
+
+1. Stream Processing — NATS Streams & Consumer Log (F-04)
+# Lihat 7 stream JetStream & jumlah pesan/pending
+
+curl -s http://127.0.0.1:8222/jsz?streams=true | python3 -m json.tool | grep -E '"name"|"messages"|"num_pending"'
+# Lihat log live bronze-consumer (menunjukkan batch masuk, Spark persistent, upsert & ack)
+docker compose -f compose.dev.yaml --profile dev logs --tail=20 consumer
+
+2. Trigger 1 Event Stream Masuk (Idempoten) (F-04 / F-05)
+# Kirim 1 event Bronze TomTom ke NATS -> consumer langsung proses dalam ~1 detik
+docker compose -f compose.dev.yaml --profile dev exec -T consumer python3 - --wmata-prefix __none__ --traffic-prefix __none__ --tomtom-prefix tomtom/flow/ --limit 1 < tools/backfill_bronze.py
+docker compose -f compose.dev.yaml --profile dev logs --tail=10 consumer
+
+3. Cek DLQ & Simulasi Event Rusak/Telat (F-05)
+# 3a. Inspeksi isi Dead Letter Queue (wmata-dlq)
+docker compose -f compose.dev.yaml --profile dev exec -T consumer python3 - --list --limit 10 < tools/replay_dlq.py
+
+# 3b. (Opsional — demo live!) Kirim 1 JSON rusak + 1 event telat >20 menit ke NATS, lalu cek DLQ
+docker compose -f compose.dev.yaml --profile dev exec -T consumer python3 - <<'PY'
+import asyncio, json, nats
+async def main():
+    nc = await nats.connect("nats://nats:4222")
+    js = nc.jetstream()
+    await js.publish("wmata.realtime.bronze_data", b'{"bad-json')
+    await js.publish("wmata.realtime.bronze_data", json.dumps({
+        "event_id": "demo-late-1",
+        "event_time": "2026-01-01T00:00:00+00:00",
+        "ingest_time": "2026-12-23T05:00:00+00:00",
+        "payload_version": "v1", "source": "seaweedfs",
+        "bucket": "wmata", "s3_key": "bronze_2026/bus_positions/demo_late.jsonl.gz",
+        "etag": "demo-late-etag", "event_type": "create"
+    }).encode())
+    await nc.close()
+asyncio.run(main())
+PY
+sleep 6
+docker compose -f compose.dev.yaml --profile dev exec -T consumer python3 - --list --limit 10 < tools/replay_dlq.py
+
+# 3c. Cek dry-run replay DLQ
+docker compose -f compose.dev.yaml --profile dev exec -T consumer python3 - --replay --bucket wmata --dry-run --limit 5 < tools/replay_dlq.py
+
+4. HA Failover & Replikasi Spock (F-17)
+# 4a. Cek status replikasi Spock normal (semua 'replicating')
+docker compose -f compose.dev.yaml --profile dev exec -T spock-silver-1 psql -U postgres -d wmata -c "SELECT subscription_name, status FROM spock.sub_show_status();"
+
+# 4b. Cek node aktif yang melayani port RW HAProxy (5433) -> awalnya spock-silver-1
+docker compose -f compose.dev.yaml --profile dev exec -T consumer python3 -c "import psycopg2; c=psycopg2.connect(host='haproxy',port=5433,dbname='wmata',user='postgres',password='postgres'); cur=c.cursor(); cur.execute('SELECT inet_server_addr(), count(*) FROM public.bus_trip_snapshot'); print(cur.fetchone())"
+
+# 4c. (Opsional — live failover, butuh ±10 detik) Matikan node 1, cek query otomatis pindah ke node 2 dengan jumlah baris tetap sama
+docker compose -f compose.dev.yaml --profile dev stop spock-silver-1
+sleep 8
+docker compose -f compose.dev.yaml --profile dev exec -T consumer python3 -c "import psycopg2; c=psycopg2.connect(host='haproxy',port=5433,dbname='wmata',user='postgres',password='postgres'); cur=c.cursor(); cur.execute('SELECT inet_server_addr(), count(*) FROM public.bus_trip_snapshot'); print('FAILOVER NODE:', cur.fetchone())"
+
+# 4d. Nyalakan kembali node 1 & verifikasi replikasi pulih
+docker compose -f compose.dev.yaml --profile dev start spock-silver-1
+sleep 10
+docker compose -f compose.dev.yaml --profile dev exec -T spock-silver-1 psql -U postgres -d wmata -c "SELECT subscription_name, status FROM spock.sub_show_status();"
+
+5. Bukti Profiling Lag & Benchmark Spark persistent vs submit (F-19)
+# Tampilkan hasil benchmark A/B yang sudah terekam di CSV
+python3 - <<'PY'
+import csv
+with open("docs/benchmark_results.csv") as f:
+    for r in csv.DictReader(f):
+        print(f"{r['label']:22s} | mode={r['consumer_spark_mode']:10s} | lag p50/p95={r['stream_lag_p50_sec']}s/{r['stream_lag_p95_sec']}s | api p95={r['api_routes_p95_ms']}ms | silver={r['silver_bus_trip_snapshot_rows']}")
+PY
+
+# Lihat rata-rata durasi tiap job langsung dari database Gold
+docker compose -f compose.dev.yaml --profile dev exec -T spock-gold-1 psql -U postgres -d wmata -c "
+SELECT job_name, count(*) AS runs,
+       round(avg(EXTRACT(EPOCH FROM (finished_at - started_at)))::numeric, 2) AS avg_sec,
+       round(max(EXTRACT(EPOCH FROM (finished_at - started_at)))::numeric, 2) AS max_sec
+FROM public.pipeline_runs
+WHERE finished_at IS NOT NULL
+GROUP BY job_name ORDER BY runs DESC;"
+
+6. Medallion Layer — Jumlah Data Silver vs Gold (F-06)
+# Tabel & jumlah baris di Silver
+docker compose -f compose.dev.yaml --profile dev exec -T spock-silver-1 psql -U postgres -d wmata -c "SELECT 'silver.bus_trip_snapshot' AS tbl, count(*) FROM public.bus_trip_snapshot UNION ALL SELECT 'silver.route_stats', count(*) FROM public.route_stats;"
+
+# Tabel & jumlah baris di Gold
+docker compose -f compose.dev.yaml --profile dev exec -T spock-gold-1 psql -U postgres -d wmata -c "
+SELECT 'gold.trip_delay_features' AS tbl, count(*) FROM public.trip_delay_features
+UNION ALL SELECT 'gold.route_daily_reliability', count(*) FROM public.route_daily_reliability
+UNION ALL SELECT 'gold.model_predictions', count(*) FROM public.model_predictions;"
+
+7. Analytical Storage — Query Parquet Snapshot vs Postgres lewat Trino (F-07)
+# Query lintas-katalog di Trino: Parquet di SeaweedFS vs PostgreSQL Gold
+docker compose -f compose.dev.yaml --profile dev exec -T trino trino --execute "
+SELECT 'parquet_seaweedfs' AS source, count(*) AS rows FROM lake_parquet.gold.trip_delay_features
+UNION ALL
+SELECT 'postgres_gold' AS source, count(*) AS rows FROM gold_wmata.public.trip_delay_features;"
+
+8. Quality Gate (F-08 — Custom SQL Checks)
+# Jalankan seluruh check Silver + Gold (menulis hasil ke public.data_quality_runs & quality/reports/latest.json)
+docker compose -f compose.dev.yaml --profile dev exec -T -e PYTHONPATH=/opt/dagster/app dagster-user-code python -m quality.checks --layer all
+
+9. Row-Level Quarantine (F-08)
+# 9a. Lihat ringkasan baris yang sudah dikarantina
+docker compose -f compose.dev.yaml --profile dev exec -T spock-gold-1 psql -U postgres -d wmata -c "SELECT reason, count(*) FROM public.data_quality_quarantine GROUP BY reason;"
+
+# 9b. (Opsional — demo live!) Insert 1 baris invalid (delay 999 menit) ke staging -> jalankan quarantine -> buktikan staging bersih (0)
+docker compose -f compose.dev.yaml --profile dev exec -T spock-gold-1 psql -U postgres -d wmata -c "
+INSERT INTO public.trip_delay_features_staging
+  (trip_key, snapshot_ts, route_id, service_date, deviation_now, speed_kmh, progress_pct, target_deviation_15m)
+VALUES ('demo-bad-trip|2026-12-23', now(), '70', current_date, 5.0, 20.0, 0.5, 999.0);"
+
+docker compose -f compose.dev.yaml --profile dev exec -T -e PYTHONPATH=/opt/dagster/app dagster-user-code python -m quality.quarantine --dataset gold_staging --run-id demo-quar-1
+
+docker compose -f compose.dev.yaml --profile dev exec -T spock-gold-1 psql -U postgres -d wmata -c "
+SELECT quarantine_id, business_key, reason FROM public.data_quality_quarantine ORDER BY quarantined_at DESC LIMIT 3;"
+
+10. Metadata & Runtime Lineage (F-09)
+# Lihat runtime lineage terbaru (run_id, input/output dataset, row_counts, git_commit)
+docker compose -f compose.dev.yaml --profile dev exec -T spock-gold-1 psql -U postgres -d wmata -c "
+SELECT left(run_id, 8) AS run_id, job_name, layer, status,
+       input_datasets, output_datasets, left(git_commit, 7) AS commit
+FROM public.pipeline_runs
+ORDER BY started_at DESC
+LIMIT 8;"
+
+# Lihat static lineage JSON
+cat docs/lineage.json | head -n 35
